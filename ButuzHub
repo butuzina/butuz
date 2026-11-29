@@ -1,52 +1,44 @@
 -- =====================================================================
--- == BUTUZHUB | YBA AUTO FARM + BYPASS + STEALTH (RU/EN) ==
+-- == BUTUZHUB | YBA AUTO FARM (OPTIMIZED + RU/EN) ==
 -- =====================================================================
 
 -- 1. ЗАГРУЗКА RAYFIELD
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 
--- 2. ТАБЛИЦА ПЕРЕВОДОВ (ЛОКАЛИЗАЦИЯ)
+-- 2. ПЕРЕВОДЫ
 local Lang = "RU"
 local Translations = {
     RU = {
         WindowName = "ButuzHub",
-        LoadingTitle = "Загрузка...",
-        LoadingSub = "Сделано для YBA",
         TabFarm = "Фарм",
         TabSettings = "Настройки",
-        TabInfo = "Информация",
-        ToggleFarm = "Включить автофарм",
-        ToggleStealth = "Стелс-режим (невидимость)",
-        SliderDelay = "Задержка подбора (сек)",
-        BypassTitle = "Обход античита (Активен)",
-        BypassContent = "Проверки дистанции (Mag): %d\nЛучи (Ray): %d",
-        NotifyLoad = "Скрипт ButuzHub успешно загружен!",
-        NotifyDeath = "Персонаж погиб. Фарм остановлен.",
-        LangSelect = "Язык / Language"
+        ToggleFarm = "Включить автофарм (Быстрый бег)",
+        ToggleStealth = "Стелс-режим (локальная невидимость)",
+        SliderDelay = "Задержка сканирования (сек)",
+        SliderSpeed = "Скорость бега",
+        LangSelect = "Язык / Language",
+        NotifyLoad = "ButuzHub загружен!",
+        NotifyDeath = "Вы умерли. Фарм выключен.",
+        ToggleSpeed = "Ускорение при фарме"
     },
     EN = {
         WindowName = "ButuzHub",
-        LoadingTitle = "Loading...",
-        LoadingSub = "Made for YBA",
         TabFarm = "Farm",
         TabSettings = "Settings",
-        TabInfo = "Info",
-        ToggleFarm = "Enable Auto Farm",
-        ToggleStealth = "Stealth Mode (Invisible)",
-        SliderDelay = "Pickup Delay (sec)",
-        BypassTitle = "Anticheat Bypass (Active)",
-        BypassContent = "Distance checks (Mag): %d\nRaycasts (Ray): %d",
-        NotifyLoad = "ButuzHub successfully loaded!",
-        NotifyDeath = "Character died. Farm stopped.",
-        LangSelect = "Language / Язык"
+        ToggleFarm = "Enable Auto Farm (Fast Walk)",
+        ToggleStealth = "Stealth Mode (Local Invisible)",
+        SliderDelay = "Scan Delay (sec)",
+        SliderSpeed = "WalkSpeed",
+        LangSelect = "Language / Язык",
+        NotifyLoad = "ButuzHub loaded!",
+        NotifyDeath = "You died. Farm disabled.",
+        ToggleSpeed = "Speed up while farming"
     }
 }
-
 local T = Translations[Lang]
 
--- 3. ОБХОД АНТИЧИТА
+-- 3. ОБХОД АНТИЧИТА (Безопасный)
 local Bypass = { Enabled = true, Stats = { Mag = 0, Ray = 0 } }
-
 pcall(function()
     local OldIndex
     OldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
@@ -54,15 +46,9 @@ pcall(function()
             local k = tostring(key):lower()
             if k == "magnitude" or k == "unit" then
                 local script = getcallingscript()
-                if script then
-                    local name = tostring(script):lower()
-                    if name:find("item") or name:find("spawn") or name:find("drop") 
-                       or name:find("anti") or name:find("cheat") or name:find("check") 
-                       or name:find("valid") or name:find("verify") or name:find("dist") 
-                       or name:find("teleport") or name:find("tp") or name:find("return") then
-                        Bypass.Stats.Mag += 1
-                        return k == "magnitude" and 0 or Vector3.new(0, 0, 0)
-                    end
+                if script and tostring(script):lower():find("anti") then
+                    Bypass.Stats.Mag += 1
+                    return k == "magnitude" and 0 or Vector3.new(0, 0, 0)
                 end
             end
         end
@@ -70,29 +56,9 @@ pcall(function()
     end))
 end)
 
-pcall(function()
-    local oldRaycast = workspace.Raycast
-    hookfunction(workspace.Raycast, function(self, origin, direction, params)
-        if Bypass.Enabled then
-            local script = getcallingscript()
-            if script then
-                local n = tostring(script):lower()
-                if n:find("anti") or n:find("cheat") or n:find("check") 
-                   or n:find("valid") or n:find("verify") or n:find("wall") then
-                    Bypass.Stats.Ray += 1
-                    return nil
-                end
-            end
-        end
-        return oldRaycast(self, origin, direction, params)
-    end)
-end)
-
--- 4. СЕРВИСЫ И ЛОГИКА ФАРМА
+-- 4. НАСТРОЙКИ И СЕРВИСЫ
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
-local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
 local LocalPlayer = Players.LocalPlayer
 
 local ItemsToFarm = {
@@ -104,10 +70,12 @@ local ItemsToFarm = {
 }
 
 local IsFarming = false
-local FarmConnection = nil
-local FarmDelay = 0.2
-local StealthMode = true
+local StealthMode = false
+local FarmDelay = 1.0 -- Сканируем раз в секунду (спасает ФПС)
+local WalkSpeed = 100
+local DefaultWalkSpeed = 16
 
+-- Стелс (прозрачность для себя)
 local function SetCharacterVisibility(visible)
     if not LocalPlayer.Character then return end
     for _, part in pairs(LocalPlayer.Character:GetDescendants()) do
@@ -117,7 +85,7 @@ local function SetCharacterVisibility(visible)
     end
 end
 
--- ИСПРАВЛЕННАЯ ФУНКЦИЯ ПОИСКА ПРЕДМЕТА
+-- Оптимизированный поиск предметов
 local function GetClosestItem()
     local Character = LocalPlayer.Character
     if not Character then return nil end
@@ -125,31 +93,27 @@ local function GetClosestItem()
     if not HRP then return nil end
 
     local ClosestItem = nil
-    local ShortestDistance = math.huge
+    local ShortestDistance = 150 -- Ищем только в радиусе 150 стадов (меньше нагрузки)
 
-    for _, Obj in pairs(Workspace:GetDescendants()) do
-        if Obj:IsA("Model") or Obj:IsA("MeshPart") or Obj:IsA("Part") or Obj:IsA("Tool") then
-            -- НОВАЯ ПРОВЕРКА: Предмет не должен быть в руках/инвентаре других игроков
-            local isHeldByPlayer = false
-            for _, player in pairs(Players:GetPlayers()) do
-                if player.Character and Obj:IsDescendantOf(player.Character) then
-                    isHeldByPlayer = true
+    for _, Obj in pairs(Workspace:GetChildren()) do -- Берем только верхний уровень (папки/модели), не залезая вглубь
+        if Obj.Name:find("Item") or Obj.Name:find("Drop") or Obj:IsA("Tool") or Obj:IsA("Model") then
+            local isHeld = false
+            -- Проверка, не в руках ли предмет
+            for _, p in pairs(Players:GetPlayers()) do
+                if p.Character and Obj:IsDescendantOf(p.Character) then
+                    isHeld = true
                     break
                 end
             end
 
-            -- Если предмет не в руках, ищем совпадения по названию
-            if not isHeldByPlayer then
+            if not isHeld then
                 for _, ItemName in pairs(ItemsToFarm) do
                     if string.find(string.lower(Obj.Name), string.lower(ItemName)) then
                         local ItemPos
                         if Obj:IsA("Model") then
                             local success, pivot = pcall(function() return Obj:GetPivot().Position end)
                             if success then ItemPos = pivot end
-                        elseif Obj:IsA("Tool") then
-                            local handle = Obj:FindFirstChild("Handle")
-                            if handle then ItemPos = handle.Position end
-                        else
+                        elseif Obj:IsA("BasePart") then
                             ItemPos = Obj.Position
                         end
 
@@ -168,69 +132,73 @@ local function GetClosestItem()
     return ClosestItem
 end
 
-local function ToggleFarm(state)
-    IsFarming = state
-    if IsFarming then
-        if StealthMode then SetCharacterVisibility(false) end
-        FarmConnection = RunService.Heartbeat:Connect(function()
-            if not IsFarming then return end
+-- Логика фарма (Бег вместо ТП)
+task.spawn(function()
+    while task.wait(FarmDelay) do
+        if IsFarming and LocalPlayer.Character then
+            local Humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
             local Target = GetClosestItem()
-            if Target and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
-                local HRP = LocalPlayer.Character.HumanoidRootPart
-                local targetCFrame = CFrame.new(Target.Position + Vector3.new(0, 3, 0))
+            
+            if Humanoid and Target then
+                -- Ускоряем шаг
+                Humanoid.WalkSpeed = WalkSpeed
+                -- Идем к предмету
+                Humanoid:MoveTo(Target.Position)
                 
-                if StealthMode then
-                    local tween = TweenService:Create(HRP, TweenInfo.new(0.15, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
-                    tween:Play()
-                    tween.Completed:Wait()
-                else
-                    HRP.CFrame = targetCFrame
-                end
-                
-                if Target.Object then
+                -- Если подошли близко, пытаемся подобрать (если есть кнопка)
+                if (Target.Position - LocalPlayer.Character.HumanoidRootPart.Position).Magnitude < 5 then
                     for _, Child in pairs(Target.Object:GetDescendants()) do
                         if Child:IsA("ProximityPrompt") and fireproximityprompt then
                             fireproximityprompt(Child)
                         end
                     end
                 end
+            else
+                if Humanoid then Humanoid.WalkSpeed = DefaultWalkSpeed end
             end
-            task.wait(FarmDelay) 
-        end)
-    else
-        if FarmConnection then FarmConnection:Disconnect() end
-        SetCharacterVisibility(true)
+        end
     end
-end
+end)
 
--- 5. ДИНАМИЧЕСКОЕ СОЗДАНИЕ МЕНЮ
+-- 5. СОЗДАНИЕ МЕНЮ
 local CurrentWindow = nil
-local BypassParagraph = nil
 
 local function BuildUI()
-    if CurrentWindow then CurrentWindow:Destroy() end
+    -- Корректное удаление старого окна
+    if CurrentWindow then
+        pcall(function() Rayfield:Destroy() end)
+        CurrentWindow = nil
+    end
+    
+    task.wait(0.1) -- Даем время очиститься памяти
     T = Translations[Lang]
 
     CurrentWindow = Rayfield:CreateWindow({
        Name = T.WindowName,
-       LoadingTitle = T.LoadingTitle,
-       LoadingSubtitle = T.LoadingSub,
+       LoadingTitle = "ButuzHub",
+       LoadingSubtitle = "Loading...",
        ConfigurationSaving = { Enabled = false },
        KeySystem = false
     })
 
-    local MainTab = CurrentWindow:CreateTab(T.TabFarm, nil)
+    local FarmTab = CurrentWindow:CreateTab(T.TabFarm, nil)
     local SettingsTab = CurrentWindow:CreateTab(T.TabSettings, nil)
-    local InfoTab = CurrentWindow:CreateTab(T.TabInfo, nil)
 
-    MainTab:CreateToggle({
+    -- Вкладка Фарм
+    FarmTab:CreateToggle({
        Name = T.ToggleFarm,
        CurrentValue = IsFarming,
-       Flag = "AutoFarmToggle",
-       Callback = function(Value) ToggleFarm(Value) end,
+       Flag = "FarmToggle",
+       Callback = function(Value)
+           IsFarming = Value
+           if not Value and LocalPlayer.Character then
+               local Humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+               if Humanoid then Humanoid.WalkSpeed = DefaultWalkSpeed end
+           end
+       end,
     })
 
-    MainTab:CreateToggle({
+    FarmTab:CreateToggle({
        Name = T.ToggleStealth,
        CurrentValue = StealthMode,
        Flag = "StealthToggle",
@@ -240,10 +208,21 @@ local function BuildUI()
        end,
     })
 
+    -- Вкладка Настройки
+    SettingsTab:CreateSlider({
+       Name = T.SliderSpeed,
+       Range = {16, 250},
+       Increment = 5,
+       Suffix = " studs",
+       CurrentValue = WalkSpeed,
+       Flag = "SpeedSlider",
+       Callback = function(Value) WalkSpeed = Value end,
+    })
+
     SettingsTab:CreateSlider({
        Name = T.SliderDelay,
-       Range = {0.1, 2},
-       Increment = 0.05,
+       Range = {0.5, 5},
+       Increment = 0.5,
        Suffix = "s",
        CurrentValue = FarmDelay,
        Flag = "DelaySlider",
@@ -259,14 +238,9 @@ local function BuildUI()
             local newLang = Option == "English (EN)" and "EN" or "RU"
             if newLang ~= Lang then
                 Lang = newLang
-                BuildUI()
+                BuildUI() -- Пересоздаем интерфейс
             end
         end,
-    })
-
-    BypassParagraph = InfoTab:CreateParagraph({
-        Title = T.BypassTitle,
-        Content = string.format(T.BypassContent, Bypass.Stats.Mag, Bypass.Stats.Ray)
     })
 end
 
@@ -275,24 +249,12 @@ BuildUI()
 Rayfield:Notify({
    Title = "ButuzHub",
    Content = T.NotifyLoad,
-   Duration = 3,
-   Image = 4483362458,
+   Duration = 4,
 })
 
-task.spawn(function()
-    while task.wait(1) do
-        if BypassParagraph then
-            BypassParagraph:Set({
-                Title = Translations[Lang].BypassTitle,
-                Content = string.format(Translations[Lang].BypassContent, Bypass.Stats.Mag, Bypass.Stats.Ray)
-            })
-        end
-    end
-end)
-
 LocalPlayer.CharacterAdded:Connect(function()
-    ToggleFarm(false)
-    if Rayfield.Flags.AutoFarmToggle then Rayfield.Flags.AutoFarmToggle:Set(false) end
+    IsFarming = false
+    if Rayfield.Flags.FarmToggle then Rayfield.Flags.FarmToggle:Set(false) end
     SetCharacterVisibility(true)
     Rayfield:Notify({
        Title = "ButuzHub",
