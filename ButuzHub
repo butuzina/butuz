@@ -1,11 +1,50 @@
 -- =====================================================================
--- == YBA AUTO FARM + BYPASS + STEALTH (RAYFIELD UI) ==
+-- == BUTUZHUB | YBA AUTO FARM + BYPASS + STEALTH (RU/EN) ==
 -- =====================================================================
 
--- 1. ЗАГРУЗКА ИНТЕРФЕЙСА RAYFIELD
+-- 1. ЗАГРУЗКА RAYFIELD
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 
--- 2. ОБХОД АНТИЧИТА
+-- 2. ТАБЛИЦА ПЕРЕВОДОВ (ЛОКАЛИЗАЦИЯ)
+local Lang = "RU"
+local Translations = {
+    RU = {
+        WindowName = "ButuzHub",
+        LoadingTitle = "Загрузка...",
+        LoadingSub = "Сделано для YBA",
+        TabFarm = "Фарм",
+        TabSettings = "Настройки",
+        TabInfo = "Информация",
+        ToggleFarm = "Включить автофарм",
+        ToggleStealth = "Стелс-режим (невидимость)",
+        SliderDelay = "Задержка подбора (сек)",
+        BypassTitle = "Обход античита (Активен)",
+        BypassContent = "Проверки дистанции (Mag): %d\nЛучи (Ray): %d",
+        NotifyLoad = "Скрипт ButuzHub успешно загружен!",
+        NotifyDeath = "Персонаж погиб. Фарм остановлен.",
+        LangSelect = "Язык / Language"
+    },
+    EN = {
+        WindowName = "ButuzHub",
+        LoadingTitle = "Loading...",
+        LoadingSub = "Made for YBA",
+        TabFarm = "Farm",
+        TabSettings = "Settings",
+        TabInfo = "Info",
+        ToggleFarm = "Enable Auto Farm",
+        ToggleStealth = "Stealth Mode (Invisible)",
+        SliderDelay = "Pickup Delay (sec)",
+        BypassTitle = "Anticheat Bypass (Active)",
+        BypassContent = "Distance checks (Mag): %d\nRaycasts (Ray): %d",
+        NotifyLoad = "ButuzHub successfully loaded!",
+        NotifyDeath = "Character died. Farm stopped.",
+        LangSelect = "Language / Язык"
+    }
+}
+
+local T = Translations[Lang]
+
+-- 3. ОБХОД АНТИЧИТА
 local Bypass = { Enabled = true, Stats = { Mag = 0, Ray = 0 } }
 
 pcall(function()
@@ -49,8 +88,7 @@ pcall(function()
     end)
 end)
 
-
--- 3. СЕРВИСЫ И НАСТРОЙКИ ФАРМА
+-- 4. СЕРВИСЫ И ЛОГИКА ФАРМА
 local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
@@ -70,7 +108,6 @@ local FarmConnection = nil
 local FarmDelay = 0.2
 local StealthMode = true
 
--- Логика скрытности
 local function SetCharacterVisibility(visible)
     if not LocalPlayer.Character then return end
     for _, part in pairs(LocalPlayer.Character:GetDescendants()) do
@@ -80,7 +117,7 @@ local function SetCharacterVisibility(visible)
     end
 end
 
--- Поиск ближайшего предмета
+-- ИСПРАВЛЕННАЯ ФУНКЦИЯ ПОИСКА ПРЕДМЕТА
 local function GetClosestItem()
     local Character = LocalPlayer.Character
     if not Character then return nil end
@@ -91,22 +128,37 @@ local function GetClosestItem()
     local ShortestDistance = math.huge
 
     for _, Obj in pairs(Workspace:GetDescendants()) do
-        if Obj:IsA("Model") or Obj:IsA("MeshPart") or Obj:IsA("Part") then
-            for _, ItemName in pairs(ItemsToFarm) do
-                if string.find(string.lower(Obj.Name), string.lower(ItemName)) then
-                    local ItemPos
-                    if Obj:IsA("Model") then
-                        local success, pivot = pcall(function() return Obj:GetPivot().Position end)
-                        if success then ItemPos = pivot end
-                    else
-                        ItemPos = Obj.Position
-                    end
+        if Obj:IsA("Model") or Obj:IsA("MeshPart") or Obj:IsA("Part") or Obj:IsA("Tool") then
+            -- НОВАЯ ПРОВЕРКА: Предмет не должен быть в руках/инвентаре других игроков
+            local isHeldByPlayer = false
+            for _, player in pairs(Players:GetPlayers()) do
+                if player.Character and Obj:IsDescendantOf(player.Character) then
+                    isHeldByPlayer = true
+                    break
+                end
+            end
 
-                    if ItemPos then
-                        local Distance = (ItemPos - HRP.Position).Magnitude
-                        if Distance < ShortestDistance then
-                            ShortestDistance = Distance
-                            ClosestItem = {Object = Obj, Position = ItemPos}
+            -- Если предмет не в руках, ищем совпадения по названию
+            if not isHeldByPlayer then
+                for _, ItemName in pairs(ItemsToFarm) do
+                    if string.find(string.lower(Obj.Name), string.lower(ItemName)) then
+                        local ItemPos
+                        if Obj:IsA("Model") then
+                            local success, pivot = pcall(function() return Obj:GetPivot().Position end)
+                            if success then ItemPos = pivot end
+                        elseif Obj:IsA("Tool") then
+                            local handle = Obj:FindFirstChild("Handle")
+                            if handle then ItemPos = handle.Position end
+                        else
+                            ItemPos = Obj.Position
+                        end
+
+                        if ItemPos then
+                            local Distance = (ItemPos - HRP.Position).Magnitude
+                            if Distance < ShortestDistance then
+                                ShortestDistance = Distance
+                                ClosestItem = {Object = Obj, Position = ItemPos}
+                            end
                         end
                     end
                 end
@@ -116,7 +168,6 @@ local function GetClosestItem()
     return ClosestItem
 end
 
--- Запуск фарма
 local function ToggleFarm(state)
     IsFarming = state
     if IsFarming then
@@ -152,96 +203,100 @@ local function ToggleFarm(state)
     end
 end
 
+-- 5. ДИНАМИЧЕСКОЕ СОЗДАНИЕ МЕНЮ
+local CurrentWindow = nil
+local BypassParagraph = nil
 
--- 4. СОЗДАНИЕ МЕНЮ RAYFIELD
-local Window = Rayfield:CreateWindow({
-   Name = "YBA Auto Farm",
-   LoadingTitle = "Загрузка скрипта...",
-   LoadingSubtitle = "by AI Assistant",
-   ConfigurationSaving = {
-      Enabled = false,
-      FolderName = nil,
-      FileName = "YBAConfig"
-   },
-   KeySystem = false
+local function BuildUI()
+    if CurrentWindow then CurrentWindow:Destroy() end
+    T = Translations[Lang]
+
+    CurrentWindow = Rayfield:CreateWindow({
+       Name = T.WindowName,
+       LoadingTitle = T.LoadingTitle,
+       LoadingSubtitle = T.LoadingSub,
+       ConfigurationSaving = { Enabled = false },
+       KeySystem = false
+    })
+
+    local MainTab = CurrentWindow:CreateTab(T.TabFarm, nil)
+    local SettingsTab = CurrentWindow:CreateTab(T.TabSettings, nil)
+    local InfoTab = CurrentWindow:CreateTab(T.TabInfo, nil)
+
+    MainTab:CreateToggle({
+       Name = T.ToggleFarm,
+       CurrentValue = IsFarming,
+       Flag = "AutoFarmToggle",
+       Callback = function(Value) ToggleFarm(Value) end,
+    })
+
+    MainTab:CreateToggle({
+       Name = T.ToggleStealth,
+       CurrentValue = StealthMode,
+       Flag = "StealthToggle",
+       Callback = function(Value)
+           StealthMode = Value
+           if IsFarming then SetCharacterVisibility(not Value) end
+       end,
+    })
+
+    SettingsTab:CreateSlider({
+       Name = T.SliderDelay,
+       Range = {0.1, 2},
+       Increment = 0.05,
+       Suffix = "s",
+       CurrentValue = FarmDelay,
+       Flag = "DelaySlider",
+       Callback = function(Value) FarmDelay = Value end,
+    })
+
+    SettingsTab:CreateDropdown({
+        Name = T.LangSelect,
+        Options = {"Русский (RU)", "English (EN)"},
+        CurrentOption = (Lang == "RU" and "Русский (RU)" or "English (EN)"),
+        Flag = "LangDropdown",
+        Callback = function(Option)
+            local newLang = Option == "English (EN)" and "EN" or "RU"
+            if newLang ~= Lang then
+                Lang = newLang
+                BuildUI()
+            end
+        end,
+    })
+
+    BypassParagraph = InfoTab:CreateParagraph({
+        Title = T.BypassTitle,
+        Content = string.format(T.BypassContent, Bypass.Stats.Mag, Bypass.Stats.Ray)
+    })
+end
+
+BuildUI()
+
+Rayfield:Notify({
+   Title = "ButuzHub",
+   Content = T.NotifyLoad,
+   Duration = 3,
+   Image = 4483362458,
 })
 
-local MainTab = Window:CreateTab("Фарм", nil) -- Без иконки
-local SettingsTab = Window:CreateTab("Настройки", nil)
-local InfoTab = Window:CreateTab("Статистика", nil)
-
--- Вкладка ФАРМ
-MainTab:CreateToggle({
-   Name = "Включить автофарм",
-   CurrentValue = false,
-   Flag = "AutoFarmToggle",
-   Callback = function(Value)
-       ToggleFarm(Value)
-   end,
-})
-
-MainTab:CreateToggle({
-   Name = "Стелс-режим (невидимость + Tween)",
-   CurrentValue = true,
-   Flag = "StealthToggle",
-   Callback = function(Value)
-       StealthMode = Value
-       if IsFarming then
-           SetCharacterVisibility(not Value) -- Если стелс вкл, прячем
-       end
-   end,
-})
-
--- Вкладка НАСТРОЙКИ
-SettingsTab:CreateSlider({
-   Name = "Задержка подбора (сек)",
-   Range = {0.1, 2},
-   Increment = 0.05,
-   Suffix = "s",
-   CurrentValue = 0.2,
-   Flag = "DelaySlider",
-   Callback = function(Value)
-       FarmDelay = Value
-   end,
-})
-
--- Вкладка СТАТИСТИКА
-local BypassParagraph = InfoTab:CreateParagraph({
-    Title = "Обход античита",
-    Content = "Ожидание данных..."
-})
-
--- Обновление статистики раз в секунду
 task.spawn(function()
     while task.wait(1) do
-        if BypassParagraph and BypassParagraph.Set then
+        if BypassParagraph then
             BypassParagraph:Set({
-                Title = "Обход античита (Активен)",
-                Content = string.format("Перехвачено проверок дистанции (Mag): %d\nПерехвачено лучей (Ray): %d", Bypass.Stats.Mag, Bypass.Stats.Ray)
+                Title = Translations[Lang].BypassTitle,
+                Content = string.format(Translations[Lang].BypassContent, Bypass.Stats.Mag, Bypass.Stats.Ray)
             })
         end
     end
 end)
 
--- Уведомление при запуске
-Rayfield:Notify({
-   Title = "YBA Farm",
-   Content = "Скрипт успешно загружен!",
-   Duration = 3,
-   Image = 4483362458,
-})
-
--- Сброс при смерти
 LocalPlayer.CharacterAdded:Connect(function()
-    IsFarming = false
-    -- Сбрасываем тумблер в меню
-    if Rayfield.Flags.AutoFarmToggle then
-        Rayfield.Flags.AutoFarmToggle:Set(false) 
-    end
+    ToggleFarm(false)
+    if Rayfield.Flags.AutoFarmToggle then Rayfield.Flags.AutoFarmToggle:Set(false) end
     SetCharacterVisibility(true)
     Rayfield:Notify({
-       Title = "Персонаж погиб",
-       Content = "Фарм остановлен.",
+       Title = "ButuzHub",
+       Content = Translations[Lang].NotifyDeath,
        Duration = 3,
     })
 end)
