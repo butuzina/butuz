@@ -1,0 +1,247 @@
+-- =====================================================================
+-- == YBA AUTO FARM + BYPASS + STEALTH (RAYFIELD UI) ==
+-- =====================================================================
+
+-- 1. ЗАГРУЗКА ИНТЕРФЕЙСА RAYFIELD
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+-- 2. ОБХОД АНТИЧИТА
+local Bypass = { Enabled = true, Stats = { Mag = 0, Ray = 0 } }
+
+pcall(function()
+    local OldIndex
+    OldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
+        if not checkcaller() and Bypass.Enabled and typeof(self) == "Vector3" then
+            local k = tostring(key):lower()
+            if k == "magnitude" or k == "unit" then
+                local script = getcallingscript()
+                if script then
+                    local name = tostring(script):lower()
+                    if name:find("item") or name:find("spawn") or name:find("drop") 
+                       or name:find("anti") or name:find("cheat") or name:find("check") 
+                       or name:find("valid") or name:find("verify") or name:find("dist") 
+                       or name:find("teleport") or name:find("tp") or name:find("return") then
+                        Bypass.Stats.Mag += 1
+                        return k == "magnitude" and 0 or Vector3.new(0, 0, 0)
+                    end
+                end
+            end
+        end
+        return OldIndex(self, key)
+    end))
+end)
+
+pcall(function()
+    local oldRaycast = workspace.Raycast
+    hookfunction(workspace.Raycast, function(self, origin, direction, params)
+        if Bypass.Enabled then
+            local script = getcallingscript()
+            if script then
+                local n = tostring(script):lower()
+                if n:find("anti") or n:find("cheat") or n:find("check") 
+                   or n:find("valid") or n:find("verify") or n:find("wall") then
+                    Bypass.Stats.Ray += 1
+                    return nil
+                end
+            end
+        end
+        return oldRaycast(self, origin, direction, params)
+    end)
+end)
+
+
+-- 3. СЕРВИСЫ И НАСТРОЙКИ ФАРМА
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local LocalPlayer = Players.LocalPlayer
+
+local ItemsToFarm = {
+    "Mysterious Arrow", "Rokakaka", "Pure Rokakaka", "Lucky Arrow",
+    "Rib Cage of The Saint's Corpse", "Steel Ball", "Zeppeli's Hat",
+    "Caesar's Headband", "Clackers", "Ancient Scroll",
+    "Quinton's Glove", "Stone Mask", "Lucky Stone Mask",
+    "Gold Coin", "Diamond", "DIO's Diary"
+}
+
+local IsFarming = false
+local FarmConnection = nil
+local FarmDelay = 0.2
+local StealthMode = true
+
+-- Логика скрытности
+local function SetCharacterVisibility(visible)
+    if not LocalPlayer.Character then return end
+    for _, part in pairs(LocalPlayer.Character:GetDescendants()) do
+        if part:IsA("BasePart") or part:IsA("Decal") then
+            part.LocalTransparencyModifier = visible and 0 or 1
+        end
+    end
+end
+
+-- Поиск ближайшего предмета
+local function GetClosestItem()
+    local Character = LocalPlayer.Character
+    if not Character then return nil end
+    local HRP = Character:FindFirstChild("HumanoidRootPart")
+    if not HRP then return nil end
+
+    local ClosestItem = nil
+    local ShortestDistance = math.huge
+
+    for _, Obj in pairs(Workspace:GetDescendants()) do
+        if Obj:IsA("Model") or Obj:IsA("MeshPart") or Obj:IsA("Part") then
+            for _, ItemName in pairs(ItemsToFarm) do
+                if string.find(string.lower(Obj.Name), string.lower(ItemName)) then
+                    local ItemPos
+                    if Obj:IsA("Model") then
+                        local success, pivot = pcall(function() return Obj:GetPivot().Position end)
+                        if success then ItemPos = pivot end
+                    else
+                        ItemPos = Obj.Position
+                    end
+
+                    if ItemPos then
+                        local Distance = (ItemPos - HRP.Position).Magnitude
+                        if Distance < ShortestDistance then
+                            ShortestDistance = Distance
+                            ClosestItem = {Object = Obj, Position = ItemPos}
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return ClosestItem
+end
+
+-- Запуск фарма
+local function ToggleFarm(state)
+    IsFarming = state
+    if IsFarming then
+        if StealthMode then SetCharacterVisibility(false) end
+        FarmConnection = RunService.Heartbeat:Connect(function()
+            if not IsFarming then return end
+            local Target = GetClosestItem()
+            if Target and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+                local HRP = LocalPlayer.Character.HumanoidRootPart
+                local targetCFrame = CFrame.new(Target.Position + Vector3.new(0, 3, 0))
+                
+                if StealthMode then
+                    local tween = TweenService:Create(HRP, TweenInfo.new(0.15, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
+                    tween:Play()
+                    tween.Completed:Wait()
+                else
+                    HRP.CFrame = targetCFrame
+                end
+                
+                if Target.Object then
+                    for _, Child in pairs(Target.Object:GetDescendants()) do
+                        if Child:IsA("ProximityPrompt") and fireproximityprompt then
+                            fireproximityprompt(Child)
+                        end
+                    end
+                end
+            end
+            task.wait(FarmDelay) 
+        end)
+    else
+        if FarmConnection then FarmConnection:Disconnect() end
+        SetCharacterVisibility(true)
+    end
+end
+
+
+-- 4. СОЗДАНИЕ МЕНЮ RAYFIELD
+local Window = Rayfield:CreateWindow({
+   Name = "YBA Auto Farm",
+   LoadingTitle = "Загрузка скрипта...",
+   LoadingSubtitle = "by AI Assistant",
+   ConfigurationSaving = {
+      Enabled = false,
+      FolderName = nil,
+      FileName = "YBAConfig"
+   },
+   KeySystem = false
+})
+
+local MainTab = Window:CreateTab("Фарм", nil) -- Без иконки
+local SettingsTab = Window:CreateTab("Настройки", nil)
+local InfoTab = Window:CreateTab("Статистика", nil)
+
+-- Вкладка ФАРМ
+MainTab:CreateToggle({
+   Name = "Включить автофарм",
+   CurrentValue = false,
+   Flag = "AutoFarmToggle",
+   Callback = function(Value)
+       ToggleFarm(Value)
+   end,
+})
+
+MainTab:CreateToggle({
+   Name = "Стелс-режим (невидимость + Tween)",
+   CurrentValue = true,
+   Flag = "StealthToggle",
+   Callback = function(Value)
+       StealthMode = Value
+       if IsFarming then
+           SetCharacterVisibility(not Value) -- Если стелс вкл, прячем
+       end
+   end,
+})
+
+-- Вкладка НАСТРОЙКИ
+SettingsTab:CreateSlider({
+   Name = "Задержка подбора (сек)",
+   Range = {0.1, 2},
+   Increment = 0.05,
+   Suffix = "s",
+   CurrentValue = 0.2,
+   Flag = "DelaySlider",
+   Callback = function(Value)
+       FarmDelay = Value
+   end,
+})
+
+-- Вкладка СТАТИСТИКА
+local BypassParagraph = InfoTab:CreateParagraph({
+    Title = "Обход античита",
+    Content = "Ожидание данных..."
+})
+
+-- Обновление статистики раз в секунду
+task.spawn(function()
+    while task.wait(1) do
+        if BypassParagraph and BypassParagraph.Set then
+            BypassParagraph:Set({
+                Title = "Обход античита (Активен)",
+                Content = string.format("Перехвачено проверок дистанции (Mag): %d\nПерехвачено лучей (Ray): %d", Bypass.Stats.Mag, Bypass.Stats.Ray)
+            })
+        end
+    end
+end)
+
+-- Уведомление при запуске
+Rayfield:Notify({
+   Title = "YBA Farm",
+   Content = "Скрипт успешно загружен!",
+   Duration = 3,
+   Image = 4483362458,
+})
+
+-- Сброс при смерти
+LocalPlayer.CharacterAdded:Connect(function()
+    IsFarming = false
+    -- Сбрасываем тумблер в меню
+    if Rayfield.Flags.AutoFarmToggle then
+        Rayfield.Flags.AutoFarmToggle:Set(false) 
+    end
+    SetCharacterVisibility(true)
+    Rayfield:Notify({
+       Title = "Персонаж погиб",
+       Content = "Фарм остановлен.",
+       Duration = 3,
+    })
+end)
