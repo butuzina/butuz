@@ -1,9 +1,10 @@
 --=====================================================================
 -- ButuzHub — JJS Flight + Cyan ESP + FOV + NoStun + Hitbox
--- + TP Behind (0.5s attach, камера не меняется)
+-- + TP Behind (0.5s attach, камера не меняется) [MAGNET CURSOR]
 -- + Auto Black Flash (кнопка в GUI, фикс. задержка 0.37с)
 -- + No-Stun (постоянный, отдельная кнопка) [DASH-SAFE + ACTION-GRACE]
--- + Фон GUI (кот по URL + кэш)
+-- + Фон GUI (кот по URL + кэш) + полупрозрачные кнопки
+-- + ESP Settings panel (Health / Distance / Character / Tracers / Chams HP / Fullbright / NoFog / FOV)
 --=====================================================================
 
 local Players          = game:GetService("Players")
@@ -39,6 +40,11 @@ local TP_BEHIND_DISTANCE = 3.5
 local TP_BEHIND_COOLDOWN = 0.5
 local TP_ATTACH_DURATION = 0.5
 
+-- NEW: радиус "магнита" курсора для TP Behind (в пикселях экрана)
+-- Чем больше — тем проще навестись на игрока.
+-- 40 = почти точное наведение, 80 = комфортно, 150 = цепко, 250 = очень цепко.
+local TP_CURSOR_RADIUS  = 80
+
 -- AUTO BLACK FLASH (Yuji)
 local AUTO_BF_TRIGGER_KEY   = Enum.KeyCode.Three
 local AUTO_BF_KEY           = Enum.KeyCode.Three
@@ -55,14 +61,16 @@ local ACTION_KEY_GRACE      = 0.4
 local ACTION_VELOCITY_MIN   = 20
 
 --======================= ФОН GUI (КОТ) ===============================
--- Скачивает картинку по URL, кеширует в файл, конвертирует в asset.
--- При повторном запуске берёт из кеша (ссылка Discord может протухнуть).
 local GUI_BG_URL          = "https://cdn.discordapp.com/attachments/1526704487757250721/1584547668279955597/515230A3-1BCD-4B10-8A07-998E0BC9921A.png?ex=6b2a6c83&is=6b291b03&hm=b1a999349b305f34da0c935a91b77138efcfd16900f0cd7faef93798d9976211&"
 local GUI_BG_CACHE_FILE   = "butuzhub_cat_bg.png"
-local GUI_BG_FALLBACK_ID  = "rbxassetid://0"   -- сюда rbxassetid://ID, если есть загруженный в Roblox
+local GUI_BG_FALLBACK_ID  = "rbxassetid://0"
 local GUI_BG_IMAGE        = GUI_BG_FALLBACK_ID
-local GUI_BG_TRANSPARENCY = 0.0                -- 0 = кот полностью виден, 1 = прозрачный
-local GUI_BG_DARK_OVERLAY = 0.30               -- затемнение поверх кота для читаемости текста
+local GUI_BG_TRANSPARENCY = 0.0
+local GUI_BG_DARK_OVERLAY = 0.30
+
+local BTN_TRANSP          = 0.40
+local BTN_TEXT_STROKE     = 0.55
+local SLIDER_TRANSP       = 0.30
 
 do
     local hasFs = type(isfile) == "function"
@@ -123,6 +131,21 @@ local ESP_USE_HIGHLIGHT   = true
 local ESP_USE_BOX_PARTS   = true
 local FREE_HIGHLIGHT_LIMIT = true
 
+local ESP_SHOW_HEALTH        = true
+local ESP_SHOW_DISTANCE      = true
+local ESP_SHOW_CHARACTER     = true
+local ESP_SHOW_TRACERS       = false
+local ESP_CHAMS_BY_HP        = false
+local ESP_TRACER_THICKNESS   = 1
+local ESP_TRACER_TRANSP      = 1
+
+local FULLBRIGHT_DEFAULT     = false
+local NOFOG_DEFAULT          = false
+local FOV_CHANGER_DEFAULT    = false
+local FOV_CHANGER_VALUE      = 70
+local FOV_CHANGER_MIN        = 50
+local FOV_CHANGER_MAX        = 120
+
 -- HITBOX EXPANDER
 local HITBOX_MIN_SIZE       = 5
 local HITBOX_MAX_SIZE       = 40
@@ -132,7 +155,6 @@ local HITBOX_VISUAL_COLOR   = Color3.fromRGB(255, 255, 255)
 local HITBOX_USE_RAYCAST    = false
 local HITBOX_USE_TOUCH      = true
 
--- СТАРЫЕ АНИМАЦИИ ПОЛЁТА (R6)
 local ANIM_HOVER = "rbxassetid://616111295"
 local ANIM_BOOST = "rbxassetid://282574440"
 local ANIM_FLY   = ANIM_BOOST
@@ -187,6 +209,27 @@ local autoBfIgnoreUntil = 0
 local noStunAlwaysActive = NO_STUN_ALWAYS_DEFAULT
 local noStunBtn = nil
 
+-- ESP variables
+local espHealthEnabled     = ESP_SHOW_HEALTH
+local espDistanceEnabled   = ESP_SHOW_DISTANCE
+local espCharacterEnabled  = ESP_SHOW_CHARACTER
+local espTracersEnabled    = ESP_SHOW_TRACERS
+local espChamsByHp         = ESP_CHAMS_BY_HP
+local fullbrightEnabled    = FULLBRIGHT_DEFAULT
+local noFogEnabled         = NOFOG_DEFAULT
+local fovChangerEnabled    = FOV_CHANGER_DEFAULT
+local fovChangerValue      = FOV_CHANGER_VALUE
+
+local espPanel = nil
+local espSettingsBtn = nil
+local tracerLines = {}
+local savedLighting = nil
+
+local espHealthBtn, espDistanceBtn, espCharacterBtn, espTracersBtn, espChamsBtn
+local fullbrightBtn, nofogBtn, fovChangerBtn
+local fovChangerLabel, fovChangerBar, fovChangerFill, fovChangerKnob, fovChangerSlider
+local espPanelToggleBtn
+
 --=====================================================================
 -- ACTION GRACE HELPER
 --=====================================================================
@@ -223,7 +266,6 @@ screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = playerGui
 
--- Фон-кот внутри Frame. Возвращает true, если кот реально применён.
 local function applyCatBackground(frame, cornerRadius)
     frame.ClipsDescendants = true
 
@@ -232,12 +274,10 @@ local function applyCatBackground(frame, cornerRadius)
         and GUI_BG_IMAGE ~= "rbxassetid://0"
 
     if not hasCat then
-        -- Кота нет — оставляем обычную тёмную панель
         frame.BackgroundTransparency = 0.05
         return false
     end
 
-    -- Панель прозрачная, чтобы кот был виден
     frame.BackgroundTransparency = 1
 
     local bg = Instance.new("ImageLabel")
@@ -256,7 +296,6 @@ local function applyCatBackground(frame, cornerRadius)
     bgCorner.CornerRadius = UDim.new(0, cornerRadius)
     bgCorner.Parent = bg
 
-    -- Затемнение поверх кота
     local overlay = Instance.new("Frame")
     overlay.Name = "BgOverlay"
     overlay.Size = UDim2.new(1, 0, 1, 0)
@@ -275,8 +314,8 @@ local function applyCatBackground(frame, cornerRadius)
 end
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 260, 0, 420)
-panel.Position = UDim2.new(0, 20, 0.5, -210)
+panel.Size = UDim2.new(0, 260, 0, 460)
+panel.Position = UDim2.new(0, 20, 0.5, -230)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
 panel.BackgroundTransparency = 0.05
 panel.BorderSizePixel = 0
@@ -325,10 +364,12 @@ local function makeButton(text, y, h)
     b.Size = UDim2.new(1, -20, 0, h or 34)
     b.Position = UDim2.new(0, 10, 0, y)
     b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
-    b.BackgroundTransparency = 0.05
+    b.BackgroundTransparency = BTN_TRANSP
     b.BorderSizePixel = 0
     b.Text = text
     b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextStrokeTransparency = BTN_TEXT_STROKE
+    b.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     b.Font = Enum.Font.GothamBold
     b.TextSize = 12
     b.ZIndex = 10
@@ -377,7 +418,7 @@ local speedBar = Instance.new("Frame")
 speedBar.Size = UDim2.new(1, -20, 0, 18)
 speedBar.Position = UDim2.new(0, 10, 0, 298)
 speedBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-speedBar.BackgroundTransparency = 0.1
+speedBar.BackgroundTransparency = SLIDER_TRANSP
 speedBar.BorderSizePixel = 0
 speedBar.ZIndex = 3
 speedBar.Parent = panel
@@ -451,6 +492,130 @@ hint.TextWrapped = true
 hint.ZIndex = 3
 hint.Parent = panel
 
+espSettingsBtn = makeButton("⚙ ESP SETTINGS", 420, 32)
+
+--=====================================================================
+-- ESP SETTINGS PANEL
+--=====================================================================
+
+espPanel = Instance.new("Frame")
+espPanel.Size = UDim2.new(0, 240, 0, 490)
+espPanel.Position = UDim2.new(0, 560, 0.5, -245)
+espPanel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+espPanel.BackgroundTransparency = 0.05
+espPanel.BorderSizePixel = 0
+espPanel.Visible = false
+espPanel.ZIndex = 30
+espPanel.Parent = screenGui
+Instance.new("UICorner", espPanel).CornerRadius = UDim.new(0, 10)
+applyCatBackground(espPanel, 10)
+
+local espTitle = Instance.new("TextLabel")
+espTitle.Size = UDim2.new(1, 0, 0, 24)
+espTitle.BackgroundTransparency = 1
+espTitle.Text = "ESP SETTINGS"
+espTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+espTitle.TextStrokeTransparency = 0.35
+espTitle.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+espTitle.Font = Enum.Font.GothamBold
+espTitle.TextSize = 12
+espTitle.ZIndex = 31
+espTitle.Parent = espPanel
+
+local function makeEspToggle(text, y)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -20, 0, 26)
+    b.Position = UDim2.new(0, 10, 0, y)
+    b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    b.BackgroundTransparency = BTN_TRANSP
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextStrokeTransparency = BTN_TEXT_STROKE
+    b.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.ZIndex = 32
+    b.Active = true
+    b.Parent = espPanel
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+espPanelToggleBtn = makeEspToggle("ESP: OFF", 30)
+espHealthBtn      = makeEspToggle("HEALTH BAR: ON", 60)
+espDistanceBtn    = makeEspToggle("DISTANCE: ON", 90)
+espCharacterBtn   = makeEspToggle("CHARACTER INFO: ON", 120)
+espTracersBtn     = makeEspToggle("TRACERS: OFF", 150)
+espChamsBtn       = makeEspToggle("CHAMS BY HP: OFF", 180)
+fullbrightBtn     = makeEspToggle("FULLBRIGHT: OFF", 210)
+nofogBtn          = makeEspToggle("NO FOG: OFF", 240)
+fovChangerBtn     = makeEspToggle("FOV CHANGER: OFF", 270)
+
+fovChangerLabel = Instance.new("TextLabel")
+fovChangerLabel.Size = UDim2.new(1, -20, 0, 16)
+fovChangerLabel.Position = UDim2.new(0, 10, 0, 302)
+fovChangerLabel.BackgroundTransparency = 1
+fovChangerLabel.Text = "FOV: " .. fovChangerValue
+fovChangerLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+fovChangerLabel.TextStrokeTransparency = 0.4
+fovChangerLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+fovChangerLabel.Font = Enum.Font.Gotham
+fovChangerLabel.TextSize = 11
+fovChangerLabel.TextXAlignment = Enum.TextXAlignment.Left
+fovChangerLabel.ZIndex = 32
+fovChangerLabel.Parent = espPanel
+
+fovChangerBar = Instance.new("Frame")
+fovChangerBar.Size = UDim2.new(1, -20, 0, 14)
+fovChangerBar.Position = UDim2.new(0, 10, 0, 320)
+fovChangerBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+fovChangerBar.BackgroundTransparency = SLIDER_TRANSP
+fovChangerBar.BorderSizePixel = 0
+fovChangerBar.ZIndex = 32
+fovChangerBar.Parent = espPanel
+Instance.new("UICorner", fovChangerBar).CornerRadius = UDim.new(0, 7)
+
+local fovInitRatio = (fovChangerValue - FOV_CHANGER_MIN) / (FOV_CHANGER_MAX - FOV_CHANGER_MIN)
+fovChangerFill = Instance.new("Frame")
+fovChangerFill.Size = UDim2.new(fovInitRatio, 0, 1, 0)
+fovChangerFill.BackgroundColor3 = Color3.fromRGB(120, 160, 255)
+fovChangerFill.BorderSizePixel = 0
+fovChangerFill.ZIndex = 33
+fovChangerFill.Parent = fovChangerBar
+Instance.new("UICorner", fovChangerFill).CornerRadius = UDim.new(0, 7)
+
+fovChangerKnob = Instance.new("Frame")
+fovChangerKnob.Size = UDim2.new(0, 14, 1, 2)
+fovChangerKnob.Position = UDim2.new(fovInitRatio, -7, 0, -1)
+fovChangerKnob.BackgroundColor3 = Color3.fromRGB(230, 240, 255)
+fovChangerKnob.BorderSizePixel = 0
+fovChangerKnob.ZIndex = 34
+fovChangerKnob.Parent = fovChangerBar
+Instance.new("UICorner", fovChangerKnob).CornerRadius = UDim.new(1, 0)
+
+fovChangerSlider = Instance.new("TextButton")
+fovChangerSlider.Size = UDim2.new(1, 0, 1, 0)
+fovChangerSlider.BackgroundTransparency = 1
+fovChangerSlider.Text = ""
+fovChangerSlider.ZIndex = 35
+fovChangerSlider.Active = true
+fovChangerSlider.Parent = fovChangerBar
+
+local espNote = Instance.new("TextLabel")
+espNote.Size = UDim2.new(1, -20, 0, 100)
+espNote.Position = UDim2.new(0, 10, 0, 350)
+espNote.BackgroundTransparency = 1
+espNote.Text = "Health / Distance / Character — обновляются\nв реальном времени.\nTracers — требуют Drawing API (если\nне работают — executor не поддерживает).\nChams by HP — меняет цвет Highlight\nпо здоровью цели."
+espNote.TextColor3 = Color3.fromRGB(180, 180, 200)
+espNote.TextStrokeTransparency = 0.5
+espNote.Font = Enum.Font.Gotham
+espNote.TextSize = 9
+espNote.TextWrapped = true
+espNote.TextYAlignment = Enum.TextYAlignment.Top
+espNote.ZIndex = 32
+espNote.Parent = espPanel
+
 --=====================================================================
 -- HITBOX PANEL
 --=====================================================================
@@ -497,7 +662,7 @@ local hbSizeBar = Instance.new("Frame")
 hbSizeBar.Size = UDim2.new(1, -20, 0, 14)
 hbSizeBar.Position = UDim2.new(0, 10, 0, 42)
 hbSizeBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-hbSizeBar.BackgroundTransparency = 0.1
+hbSizeBar.BackgroundTransparency = SLIDER_TRANSP
 hbSizeBar.BorderSizePixel = 0
 hbSizeBar.ZIndex = 21
 hbSizeBar.Parent = hitboxPanel
@@ -547,7 +712,7 @@ local hbTranspBar = Instance.new("Frame")
 hbTranspBar.Size = UDim2.new(1, -20, 0, 14)
 hbTranspBar.Position = UDim2.new(0, 10, 0, 76)
 hbTranspBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
-hbTranspBar.BackgroundTransparency = 0.1
+hbTranspBar.BackgroundTransparency = SLIDER_TRANSP
 hbTranspBar.BorderSizePixel = 0
 hbTranspBar.ZIndex = 21
 hbTranspBar.Parent = hitboxPanel
@@ -583,10 +748,12 @@ local allOnBtn = Instance.new("TextButton")
 allOnBtn.Size = UDim2.new(0.48, -5, 0, 24)
 allOnBtn.Position = UDim2.new(0, 10, 0, 96)
 allOnBtn.BackgroundColor3 = Color3.fromRGB(40, 120, 60)
-allOnBtn.BackgroundTransparency = 0.05
+allOnBtn.BackgroundTransparency = BTN_TRANSP
 allOnBtn.BorderSizePixel = 0
 allOnBtn.Text = "ALL ON"
 allOnBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+allOnBtn.TextStrokeTransparency = BTN_TEXT_STROKE
+allOnBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 allOnBtn.Font = Enum.Font.GothamBold
 allOnBtn.TextSize = 11
 allOnBtn.ZIndex = 22
@@ -598,10 +765,12 @@ local allOffBtn = Instance.new("TextButton")
 allOffBtn.Size = UDim2.new(0.48, -5, 0, 24)
 allOffBtn.Position = UDim2.new(0.52, 0, 0, 96)
 allOffBtn.BackgroundColor3 = Color3.fromRGB(140, 40, 40)
-allOffBtn.BackgroundTransparency = 0.05
+allOffBtn.BackgroundTransparency = BTN_TRANSP
 allOffBtn.BorderSizePixel = 0
 allOffBtn.Text = "ALL OFF"
 allOffBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+allOffBtn.TextStrokeTransparency = BTN_TEXT_STROKE
+allOffBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 allOffBtn.Font = Enum.Font.GothamBold
 allOffBtn.TextSize = 11
 allOffBtn.ZIndex = 22
@@ -728,7 +897,7 @@ local function addPlayerRow(targetPlayer)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, 26)
     row.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
-    row.BackgroundTransparency = 0.15
+    row.BackgroundTransparency = BTN_TRANSP
     row.BorderSizePixel = 0
     row.ZIndex = 23
     row.Parent = hitboxListFrame
@@ -755,9 +924,12 @@ local function addPlayerRow(targetPlayer)
     btn.BackgroundColor3 = hitboxEnabledFor[targetPlayer]
         and Color3.fromRGB(40, 160, 90)
         or Color3.fromRGB(60, 60, 70)
+    btn.BackgroundTransparency = BTN_TRANSP
     btn.BorderSizePixel = 0
     btn.Text = hitboxEnabledFor[targetPlayer] and "ON" or "OFF"
     btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextStrokeTransparency = BTN_TEXT_STROKE
+    btn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 11
     btn.ZIndex = 25
@@ -840,12 +1012,31 @@ hitboxTranspSlider.InputBegan:Connect(function(input)
     end
 end)
 
+local draggingFovSlider = false
+local function updateFovSlider(input)
+    local rel = (input.Position.X - fovChangerBar.AbsolutePosition.X) / fovChangerBar.AbsoluteSize.X
+    rel = math.clamp(rel, 0, 1)
+    fovChangerValue = math.floor(FOV_CHANGER_MIN + rel * (FOV_CHANGER_MAX - FOV_CHANGER_MIN))
+    fovChangerFill.Size = UDim2.new(rel, 0, 1, 0)
+    fovChangerKnob.Position = UDim2.new(rel, -7, 0, -1)
+    fovChangerLabel.Text = "FOV: " .. fovChangerValue
+end
+
+fovChangerSlider.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        draggingFovSlider = true
+        updateFovSlider(input)
+    end
+end)
+
 UserInputService.InputChanged:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseMovement
        or input.UserInputType == Enum.UserInputType.Touch then
         if draggingSlider then updateSpeedSlider(input) end
         if draggingHbSlider then updateHbSlider(input) end
         if draggingHbTranspSlider then updateHbTranspSlider(input) end
+        if draggingFovSlider then updateFovSlider(input) end
     end
 end)
 
@@ -855,6 +1046,7 @@ UserInputService.InputEnded:Connect(function(input)
         draggingSlider = false
         draggingHbSlider = false
         draggingHbTranspSlider = false
+        draggingFovSlider = false
     end
 end)
 
@@ -911,7 +1103,7 @@ local function stopAllAnimations()
 end
 
 --=====================================================================
--- NO-STUN (общая функция) — [DASH-SAFE + ACTION-GRACE]
+-- NO-STUN (общая функция)
 --=====================================================================
 
 local OWN_MOVER_NAMES = {
@@ -1253,6 +1445,13 @@ local function updateGui()
             or Color3.fromRGB(60, 60, 70)
         noStunBtn.Text = noStunAlwaysActive and "NO-STUN: ON" or "NO-STUN: OFF"
     end
+
+    if espPanelToggleBtn then
+        espPanelToggleBtn.Text = espEnabled and "ESP: ON" or "ESP: OFF"
+        espPanelToggleBtn.BackgroundColor3 = espEnabled
+            and Color3.fromRGB(0, 150, 220)
+            or Color3.fromRGB(60, 60, 70)
+    end
 end
 
 local function enableFly()
@@ -1304,10 +1503,11 @@ local function setFlying(state)
 end
 
 --=====================================================================
--- ЦЕЛЬ ПОД КУРСОРОМ
+-- ЦЕЛЬ ПОД КУРСОРОМ [MAGNET CURSOR]
 --=====================================================================
 
 local function getPlayerUnderCursor()
+    -- 1) Точный raycast (как раньше) — если курсор попал прямо в игрока
     local okMouse, mouse = pcall(function() return player:GetMouse() end)
     if okMouse and mouse and mouse.Target then
         local model = mouse.Target:FindFirstAncestorOfClass("Model")
@@ -1330,31 +1530,59 @@ local function getPlayerUnderCursor()
     end)
     local vpPos = mousePos - guiInset
 
+    -- 2) Raycast через точку курсора
     local okRay, ray = pcall(function()
         return camera:ViewportPointToRay(vpPos.X, vpPos.Y)
     end)
-    if not okRay or not ray then return nil end
+    if okRay and ray then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local filter = {}
+        if player.Character then table.insert(filter, player.Character) end
+        params.FilterDescendantsInstances = filter
+        params.IgnoreWater = true
 
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    local filter = {}
-    if player.Character then table.insert(filter, player.Character) end
-    params.FilterDescendantsInstances = filter
-    params.IgnoreWater = true
-
-    local okHit, result = pcall(function()
-        return workspace:Raycast(ray.Origin, ray.Direction * 500, params)
-    end)
-    if not okHit or not result or not result.Instance then return nil end
-
-    local inst = result.Instance
-    local model = inst:FindFirstAncestorOfClass("Model")
-    while model do
-        local p = Players:GetPlayerFromCharacter(model)
-        if p and p ~= player then return p end
-        model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model") or nil
+        local okHit, result = pcall(function()
+            return workspace:Raycast(ray.Origin, ray.Direction * 500, params)
+        end)
+        if okHit and result and result.Instance then
+            local inst = result.Instance
+            local model = inst:FindFirstAncestorOfClass("Model")
+            while model do
+                local p = Players:GetPlayerFromCharacter(model)
+                if p and p ~= player then return p end
+                model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model") or nil
+            end
+        end
     end
-    return nil
+
+    -- 3) "Магнит": если raycast не попал в игрока — ищем ближайшего
+    --    игрока по экранным координатам в пределах TP_CURSOR_RADIUS пикселей
+    local bestPlayer = nil
+    local bestDist = TP_CURSOR_RADIUS
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local char = p.Character
+            if char then
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local okW, screenPos, onScreen = pcall(function()
+                        return camera:WorldToViewportPoint(hrp.Position)
+                    end)
+                    if okW and onScreen and screenPos then
+                        local d = (Vector2.new(screenPos.X, screenPos.Y) - vpPos).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestPlayer = p
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPlayer
 end
 
 --=====================================================================
@@ -1584,6 +1812,157 @@ local function setNoStunAlways(state)
 end
 
 --=====================================================================
+-- ESP — РАСШИРЕННЫЕ ХЕЛПЕРЫ
+--=====================================================================
+
+local function hasDrawing()
+    return type(Drawing) == "table" and type(Drawing.new) == "function"
+end
+
+local function createTracerLine()
+    if not hasDrawing() then return nil end
+    local ok, line = pcall(function()
+        local l = Drawing.new("Line")
+        l.Visible = false
+        l.Thickness = ESP_TRACER_THICKNESS
+        l.Color = ESP_OUTLINE_COLOR
+        l.Transparency = ESP_TRACER_TRANSP
+        return l
+    end)
+    if ok then return line end
+    return nil
+end
+
+local function destroyTracer(targetPlayer)
+    local line = tracerLines[targetPlayer]
+    if line then
+        pcall(function() line:Remove() end)
+        tracerLines[targetPlayer] = nil
+    end
+end
+
+local function updateTracerForPlayer(targetPlayer)
+    local line = tracerLines[targetPlayer]
+    if not line then return end
+
+    if not espEnabled or not espTracersEnabled then
+        pcall(function() line.Visible = false end)
+        return
+    end
+
+    local char = targetPlayer.Character
+    if not char then
+        pcall(function() line.Visible = false end)
+        return
+    end
+
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        pcall(function() line.Visible = false end)
+        return
+    end
+
+    local cam = workspace.CurrentCamera
+    if not cam then
+        pcall(function() line.Visible = false end)
+        return
+    end
+
+    local screenPos, onScreen = cam:WorldToViewportPoint(hrp.Position)
+    if not onScreen then
+        pcall(function() line.Visible = false end)
+        return
+    end
+
+    local vp = cam.ViewportSize
+    local originX = vp.X / 2
+    local originY = vp.Y
+
+    pcall(function()
+        line.From = Vector2.new(originX, originY)
+        line.To = Vector2.new(screenPos.X, screenPos.Y)
+        line.Thickness = ESP_TRACER_THICKNESS
+        line.Color = ESP_OUTLINE_COLOR
+        line.Transparency = ESP_TRACER_TRANSP
+        line.Visible = true
+    end)
+end
+
+local function getCharacterInfo(char)
+    if not char then return nil end
+    local possibleAttrs = { "Character", "CharacterName", "CharName", "Form", "Name" }
+    for _, attr in ipairs(possibleAttrs) do
+        local ok, val = pcall(function() return char:GetAttribute(attr) end)
+        if ok and type(val) == "string" and val ~= "" then
+            return val
+        end
+    end
+    return nil
+end
+
+local function saveLighting()
+    if savedLighting then return end
+    local L = game:GetService("Lighting")
+    savedLighting = {
+        Brightness     = L.Brightness,
+        ClockTime      = L.ClockTime,
+        FogEnd         = L.FogEnd,
+        FogStart       = L.FogStart,
+        GlobalShadows  = L.GlobalShadows,
+        Ambient        = L.Ambient,
+        OutdoorAmbient = L.OutdoorAmbient,
+    }
+end
+
+local function applyFullbright()
+    local L = game:GetService("Lighting")
+    if fullbrightEnabled then
+        saveLighting()
+        L.Brightness = 2
+        L.ClockTime = 14
+        L.GlobalShadows = false
+        L.Ambient = Color3.fromRGB(178, 178, 178)
+        L.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+    else
+        if savedLighting then
+            L.Brightness = savedLighting.Brightness
+            L.ClockTime = savedLighting.ClockTime
+            L.GlobalShadows = savedLighting.GlobalShadows
+            L.Ambient = savedLighting.Ambient
+            L.OutdoorAmbient = savedLighting.OutdoorAmbient
+        end
+    end
+end
+
+local function applyNoFog()
+    local L = game:GetService("Lighting")
+    if noFogEnabled then
+        saveLighting()
+        L.FogEnd = 100000
+        L.FogStart = 0
+    else
+        if savedLighting then
+            L.FogEnd = savedLighting.FogEnd
+            L.FogStart = savedLighting.FogStart
+        end
+    end
+end
+
+local function refreshESPEntries()
+    for _, entry in pairs(espEntries) do
+        if entry.hpBar and entry.hpBar.Parent then
+            entry.hpBar.Visible = espHealthEnabled
+        end
+        if entry.distLbl and entry.distLbl.Parent then
+            entry.distLbl.Visible = espDistanceEnabled
+        end
+        if entry.charLbl and entry.charLbl.Parent then
+            entry.charLbl.Visible = espCharacterEnabled
+        end
+    end
+end
+
+--=====================================================================
 -- ESP
 --=====================================================================
 
@@ -1660,6 +2039,7 @@ local function removeESP(targetPlayer)
         end
     end
 
+    destroyTracer(targetPlayer)
     espEntries[targetPlayer] = nil
 end
 
@@ -1726,16 +2106,19 @@ local function createESP(targetPlayer)
         end
     end
 
+    -- Билборд 160x64, все элементы ВНУТРИ bounds
     local bb = Instance.new("BillboardGui")
     bb.Name = "ButuzHub_ESP_Name"
-    bb.Size = UDim2.new(0, 140, 0, 24)
-    bb.StudsOffset = Vector3.new(0, 3.6, 0)
+    bb.Size = UDim2.new(0, 160, 0, 64)
+    bb.StudsOffset = Vector3.new(0, 4.6, 0)
     bb.AlwaysOnTop = true
     bb.Parent = espGuiFolder
     bb.Adornee = hrp
 
+    -- Name (строка 1: Y 0-20)
     local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(1, 0, 1, 0)
+    lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.Position = UDim2.new(0, 0, 0, 0)
     lbl.BackgroundTransparency = 1
     lbl.Text = targetPlayer.Name
     lbl.TextColor3 = ESP_NAME_COLOR
@@ -1745,6 +2128,69 @@ local function createESP(targetPlayer)
     lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     lbl.Parent = bb
     entry.bb = bb
+
+    -- Health Bar (строка 2: Y 22-27)
+    local hpBg = Instance.new("Frame")
+    hpBg.Name = "ESP_HealthBar"
+    hpBg.Size = UDim2.new(1, -8, 0, 5)
+    hpBg.Position = UDim2.new(0, 4, 0, 22)
+    hpBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    hpBg.BackgroundTransparency = 0.3
+    hpBg.BorderSizePixel = 0
+    hpBg.Visible = espHealthEnabled
+    hpBg.ZIndex = 10
+    hpBg.Parent = bb
+
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "Fill"
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+    hpFill.BorderSizePixel = 0
+    hpFill.ZIndex = 11
+    hpFill.Parent = hpBg
+
+    -- Distance (строка 3: Y 29-43)
+    local distLbl = Instance.new("TextLabel")
+    distLbl.Name = "ESP_Distance"
+    distLbl.Size = UDim2.new(1, 0, 0, 14)
+    distLbl.Position = UDim2.new(0, 0, 0, 29)
+    distLbl.BackgroundTransparency = 1
+    distLbl.Text = ""
+    distLbl.TextColor3 = Color3.fromRGB(255, 255, 200)
+    distLbl.Font = Enum.Font.Gotham
+    distLbl.TextSize = 11
+    distLbl.TextStrokeTransparency = 0.4
+    distLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    distLbl.Visible = espDistanceEnabled
+    distLbl.ZIndex = 12
+    distLbl.Parent = bb
+
+    -- Character Info (строка 4: Y 45-59)
+    local charLbl = Instance.new("TextLabel")
+    charLbl.Name = "ESP_Character"
+    charLbl.Size = UDim2.new(1, 0, 0, 14)
+    charLbl.Position = UDim2.new(0, 0, 0, 45)
+    charLbl.BackgroundTransparency = 1
+    charLbl.Text = ""
+    charLbl.TextColor3 = Color3.fromRGB(255, 200, 120)
+    charLbl.Font = Enum.Font.Gotham
+    charLbl.TextSize = 11
+    charLbl.TextStrokeTransparency = 0.4
+    charLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    charLbl.Visible = espCharacterEnabled
+    charLbl.ZIndex = 12
+    charLbl.Parent = bb
+
+    entry.hpBar = hpBg
+    entry.hpFill = hpFill
+    entry.distLbl = distLbl
+    entry.charLbl = charLbl
+
+    if espTracersEnabled and hasDrawing() then
+        if not tracerLines[targetPlayer] then
+            tracerLines[targetPlayer] = createTracerLine()
+        end
+    end
 
     espEntries[targetPlayer] = entry
 end
@@ -1813,6 +2259,69 @@ local function syncESP(targetPlayer)
     if entry.bb and entry.bb.Parent then
         if entry.bb.Adornee ~= hrp then entry.bb.Adornee = hrp end
     end
+
+    local hum = character:FindFirstChildOfClass("Humanoid")
+    local ratio = 1
+    if hum then
+        ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    end
+
+    if entry.hpBar and entry.hpBar.Parent then
+        entry.hpBar.Visible = espHealthEnabled
+        if espHealthEnabled and entry.hpFill then
+            entry.hpFill.Size = UDim2.new(ratio, 0, 1, 0)
+            local col
+            if ratio > 0.6 then
+                col = Color3.fromRGB(0, 255, 0)
+            elseif ratio > 0.3 then
+                col = Color3.fromRGB(255, 200, 0)
+            else
+                col = Color3.fromRGB(255, 60, 60)
+            end
+            entry.hpFill.BackgroundColor3 = col
+        end
+    end
+
+    if entry.distLbl and entry.distLbl.Parent then
+        entry.distLbl.Visible = espDistanceEnabled
+        if espDistanceEnabled then
+            local cam = workspace.CurrentCamera
+            if cam then
+                local dist = (cam.CFrame.Position - hrp.Position).Magnitude
+                entry.distLbl.Text = string.format("%.0fm", dist)
+            end
+        end
+    end
+
+    if entry.charLbl and entry.charLbl.Parent then
+        entry.charLbl.Visible = espCharacterEnabled
+        if espCharacterEnabled then
+            local info = getCharacterInfo(character)
+            if info then
+                entry.charLbl.Text = info
+            elseif character.Name ~= targetPlayer.Name then
+                entry.charLbl.Text = character.Name
+            else
+                entry.charLbl.Text = ""
+            end
+        end
+    end
+
+    if entry.highlight and entry.highlight.Parent then
+        if espChamsByHp then
+            if ratio > 0.6 then
+                entry.highlight.OutlineColor = ESP_OUTLINE_COLOR
+            elseif ratio > 0.3 then
+                entry.highlight.OutlineColor = Color3.fromRGB(255, 200, 0)
+            else
+                entry.highlight.OutlineColor = Color3.fromRGB(255, 60, 60)
+            end
+        else
+            if entry.highlight.OutlineColor ~= ESP_OUTLINE_COLOR then
+                entry.highlight.OutlineColor = ESP_OUTLINE_COLOR
+            end
+        end
+    end
 end
 
 local function setESP(state)
@@ -1827,6 +2336,9 @@ local function setESP(state)
         print("[ButuzHub] ESP ON")
     else
         for p, _ in pairs(espEntries) do removeESP(p) end
+        for p, _ in pairs(tracerLines) do
+            destroyTracer(p)
+        end
         restoreForeignHighlights()
         print("[ButuzHub] ESP OFF")
     end
@@ -1843,6 +2355,10 @@ espBtn.MouseButton1Click:Connect(function() setESP(not espEnabled) end)
 hitboxBtn.MouseButton1Click:Connect(function()
     hitboxPanel.Visible = not hitboxPanel.Visible
     updateGui()
+end)
+
+espSettingsBtn.MouseButton1Click:Connect(function()
+    espPanel.Visible = not espPanel.Visible
 end)
 
 tpBehindBtn.MouseButton1Click:Connect(function()
@@ -1868,6 +2384,122 @@ allOffBtn.MouseButton1Click:Connect(function()
         setHitboxFor(p, false)
     end
 end)
+
+--=====================================================================
+-- ESP SETTINGS handlers
+--=====================================================================
+
+local function refreshEspPanelButtons()
+    if espPanelToggleBtn then
+        espPanelToggleBtn.Text = espEnabled and "ESP: ON" or "ESP: OFF"
+        espPanelToggleBtn.BackgroundColor3 = espEnabled and Color3.fromRGB(0,150,220) or Color3.fromRGB(60,60,70)
+    end
+    if espHealthBtn then
+        espHealthBtn.Text = "HEALTH BAR: " .. (espHealthEnabled and "ON" or "OFF")
+        espHealthBtn.BackgroundColor3 = espHealthEnabled and Color3.fromRGB(40,160,90) or Color3.fromRGB(60,60,70)
+    end
+    if espDistanceBtn then
+        espDistanceBtn.Text = "DISTANCE: " .. (espDistanceEnabled and "ON" or "OFF")
+        espDistanceBtn.BackgroundColor3 = espDistanceEnabled and Color3.fromRGB(40,160,90) or Color3.fromRGB(60,60,70)
+    end
+    if espCharacterBtn then
+        espCharacterBtn.Text = "CHARACTER INFO: " .. (espCharacterEnabled and "ON" or "OFF")
+        espCharacterBtn.BackgroundColor3 = espCharacterEnabled and Color3.fromRGB(40,160,90) or Color3.fromRGB(60,60,70)
+    end
+    if espTracersBtn then
+        espTracersBtn.Text = "TRACERS: " .. (espTracersEnabled and "ON" or "OFF")
+        espTracersBtn.BackgroundColor3 = espTracersEnabled and Color3.fromRGB(40,160,90) or Color3.fromRGB(60,60,70)
+    end
+    if espChamsBtn then
+        espChamsBtn.Text = "CHAMS BY HP: " .. (espChamsByHp and "ON" or "OFF")
+        espChamsBtn.BackgroundColor3 = espChamsByHp and Color3.fromRGB(40,160,90) or Color3.fromRGB(60,60,70)
+    end
+    if fullbrightBtn then
+        fullbrightBtn.Text = "FULLBRIGHT: " .. (fullbrightEnabled and "ON" or "OFF")
+        fullbrightBtn.BackgroundColor3 = fullbrightEnabled and Color3.fromRGB(200,150,40) or Color3.fromRGB(60,60,70)
+    end
+    if nofogBtn then
+        nofogBtn.Text = "NO FOG: " .. (noFogEnabled and "ON" or "OFF")
+        nofogBtn.BackgroundColor3 = noFogEnabled and Color3.fromRGB(120,120,180) or Color3.fromRGB(60,60,70)
+    end
+    if fovChangerBtn then
+        fovChangerBtn.Text = "FOV CHANGER: " .. (fovChangerEnabled and "ON" or "OFF")
+        fovChangerBtn.BackgroundColor3 = fovChangerEnabled and Color3.fromRGB(120,160,255) or Color3.fromRGB(60,60,70)
+    end
+end
+
+espPanelToggleBtn.MouseButton1Click:Connect(function()
+    setESP(not espEnabled)
+    refreshEspPanelButtons()
+end)
+
+espHealthBtn.MouseButton1Click:Connect(function()
+    espHealthEnabled = not espHealthEnabled
+    refreshESPEntries()
+    refreshEspPanelButtons()
+end)
+
+espDistanceBtn.MouseButton1Click:Connect(function()
+    espDistanceEnabled = not espDistanceEnabled
+    refreshESPEntries()
+    refreshEspPanelButtons()
+end)
+
+espCharacterBtn.MouseButton1Click:Connect(function()
+    espCharacterEnabled = not espCharacterEnabled
+    refreshESPEntries()
+    refreshEspPanelButtons()
+end)
+
+espTracersBtn.MouseButton1Click:Connect(function()
+    espTracersEnabled = not espTracersEnabled
+    if espTracersEnabled and hasDrawing() and espEnabled then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= player and not tracerLines[p] then
+                tracerLines[p] = createTracerLine()
+            end
+        end
+    end
+    refreshEspPanelButtons()
+    if not hasDrawing() then
+        warn("[ButuzHub] Drawing API недоступен — tracers не будут работать")
+    end
+end)
+
+espChamsBtn.MouseButton1Click:Connect(function()
+    espChamsByHp = not espChamsByHp
+    if not espChamsByHp then
+        for _, entry in pairs(espEntries) do
+            if entry.highlight and entry.highlight.Parent then
+                entry.highlight.OutlineColor = ESP_OUTLINE_COLOR
+            end
+        end
+    end
+    refreshEspPanelButtons()
+end)
+
+fullbrightBtn.MouseButton1Click:Connect(function()
+    fullbrightEnabled = not fullbrightEnabled
+    applyFullbright()
+    refreshEspPanelButtons()
+end)
+
+nofogBtn.MouseButton1Click:Connect(function()
+    noFogEnabled = not noFogEnabled
+    applyNoFog()
+    refreshEspPanelButtons()
+end)
+
+fovChangerBtn.MouseButton1Click:Connect(function()
+    fovChangerEnabled = not fovChangerEnabled
+    if not fovChangerEnabled then
+        local cam = workspace.CurrentCamera
+        if cam and baseFov then cam.FieldOfView = baseFov end
+    end
+    refreshEspPanelButtons()
+end)
+
+refreshEspPanelButtons()
 
 UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
@@ -2038,6 +2670,31 @@ RunService.RenderStepped:Connect(function(dt)
 end)
 
 --=====================================================================
+-- Tracers + FOV render loop
+--=====================================================================
+
+RunService.RenderStepped:Connect(function()
+    if hasDrawing() then
+        if not espEnabled or not espTracersEnabled then
+            for _, line in pairs(tracerLines) do
+                pcall(function() line.Visible = false end)
+            end
+        else
+            for p, _ in pairs(tracerLines) do
+                updateTracerForPlayer(p)
+            end
+        end
+    end
+
+    if fovChangerEnabled and not flying then
+        local cam = workspace.CurrentCamera
+        if cam and math.abs(cam.FieldOfView - fovChangerValue) > 0.1 then
+            cam.FieldOfView = fovChangerValue
+        end
+    end
+end)
+
+--=====================================================================
 -- PLAYER EVENTS
 --=====================================================================
 
@@ -2054,6 +2711,7 @@ Players.PlayerRemoving:Connect(function(p)
     removeHitbox(p)
     removePlayerRow(p)
     removeESP(p)
+    destroyTracer(p)
     if tpAttachTarget == p then stopTpAttach() end
 end)
 
@@ -2131,4 +2789,4 @@ if player.Character then
 end
 
 updateGui()
-print("[ButuzHub] Готово: No-Stun DASH-SAFE + ACTION-GRACE + Cat BG. Debug=" .. tostring(NOSTUN_DEBUG))
+print("[ButuzHub] Готово: No-Stun + Cat BG + Transparent buttons + ESP Settings + TP Cursor Magnet (R=" .. TP_CURSOR_RADIUS .. "). Debug=" .. tostring(NOSTUN_DEBUG))
