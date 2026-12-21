@@ -2,7 +2,8 @@
 -- ButuzHub — JJS Flight + Cyan ESP + FOV + NoStun + Hitbox
 -- + TP Behind (0.5s attach, камера не меняется)
 -- + Auto Black Flash (кнопка в GUI, фикс. задержка 0.37с)
--- + No-Stun (постоянный, отдельная кнопка) [DASH-SAFE]
+-- + No-Stun (постоянный, отдельная кнопка) [DASH-SAFE + ACTION-GRACE]
+-- + Фон GUI (кот по URL + кэш)
 --=====================================================================
 
 local Players          = game:GetService("Players")
@@ -47,10 +48,70 @@ local AUTO_BF_IGNORE_WINDOW = 0.15
 -- NO-STUN
 local NO_STUN_ALWAYS_DEFAULT = false
 local NOSTUN_DEBUG           = true
--- Порог скорости для BodyVelocity/LinearVelocity:
--- мувер с |V| < порога считается "удерживающим" (стан) и удаляется.
--- Мувер с |V| >= порога считается движением (dash/способность) и не трогается.
 local VELOCITY_MOVER_KILL_THRESHOLD = 5
+
+-- ACTION GRACE (защита кувырка/dash/способностей от no-stun)
+local ACTION_KEY_GRACE      = 0.4
+local ACTION_VELOCITY_MIN   = 20
+
+--======================= ФОН GUI (КОТ) ===============================
+-- Скачивает картинку по URL, кеширует в файл, конвертирует в asset.
+-- При повторном запуске берёт из кеша (ссылка Discord может протухнуть).
+local GUI_BG_URL          = "https://cdn.discordapp.com/attachments/1526704487757250721/1584547668279955597/515230A3-1BCD-4B10-8A07-998E0BC9921A.png?ex=6b2a6c83&is=6b291b03&hm=b1a999349b305f34da0c935a91b77138efcfd16900f0cd7faef93798d9976211&"
+local GUI_BG_CACHE_FILE   = "butuzhub_cat_bg.png"
+local GUI_BG_FALLBACK_ID  = "rbxassetid://0"   -- сюда rbxassetid://ID, если есть загруженный в Roblox
+local GUI_BG_IMAGE        = GUI_BG_FALLBACK_ID
+local GUI_BG_TRANSPARENCY = 0.0                -- 0 = кот полностью виден, 1 = прозрачный
+local GUI_BG_DARK_OVERLAY = 0.30               -- затемнение поверх кота для читаемости текста
+
+do
+    local hasFs = type(isfile) == "function"
+                  and type(writefile) == "function"
+                  and type(getcustomasset) == "function"
+
+    if hasFs then
+        if not isfile(GUI_BG_CACHE_FILE) then
+            print("[ButuzHub] Cat BG: скачиваю...")
+            local ok, data = pcall(function()
+                return game:HttpGet(GUI_BG_URL)
+            end)
+            if ok and type(data) == "string" and #data > 8 then
+                local isPng = data:sub(1, 8) == "\137PNG\r\n\26\n"
+                local isJpg = data:sub(1, 2) == "\255\216"
+                if isPng or isJpg then
+                    local okW = pcall(function()
+                        writefile(GUI_BG_CACHE_FILE, data)
+                    end)
+                    if okW then
+                        print("[ButuzHub] Cat BG: скачан, " .. #data .. " байт")
+                    else
+                        warn("[ButuzHub] Cat BG: writefile failed")
+                    end
+                else
+                    warn("[ButuzHub] Cat BG: ответ не PNG/JPEG (ссылка протухла?)")
+                end
+            else
+                warn("[ButuzHub] Cat BG: download failed")
+            end
+        else
+            print("[ButuzHub] Cat BG: беру из кеша")
+        end
+
+        if isfile(GUI_BG_CACHE_FILE) then
+            local ok, asset = pcall(function()
+                return getcustomasset(GUI_BG_CACHE_FILE)
+            end)
+            if ok and type(asset) == "string" and asset ~= "" then
+                GUI_BG_IMAGE = asset
+                print("[ButuzHub] Cat BG: asset -> " .. asset)
+            else
+                warn("[ButuzHub] Cat BG: getcustomasset failed")
+            end
+        end
+    else
+        warn("[ButuzHub] Cat BG: executor не поддерживает isfile/writefile/getcustomasset")
+    end
+end
 
 -- ESP
 local ESP_OUTLINE_COLOR   = Color3.fromRGB(0, 200, 255)
@@ -71,11 +132,10 @@ local HITBOX_VISUAL_COLOR   = Color3.fromRGB(255, 255, 255)
 local HITBOX_USE_RAYCAST    = false
 local HITBOX_USE_TOUCH      = true
 
--- === СТАРЫЕ АНИМАЦИИ ПОЛЁТА (R6) ===
+-- СТАРЫЕ АНИМАЦИИ ПОЛЁТА (R6)
 local ANIM_HOVER = "rbxassetid://616111295"
 local ANIM_BOOST = "rbxassetid://282574440"
 local ANIM_FLY   = ANIM_BOOST
--- ===================================
 
 local flying           = false
 local boosting         = false
@@ -96,6 +156,7 @@ local lastFlyTime      = 0
 local foreignHighlights = {}
 
 local reactiveNoStunAttached = setmetatable({}, { __mode = "k" })
+local lastActionKeyTime = 0
 
 local hitboxSize         = HITBOX_DEFAULT_SIZE
 local hitboxTransparency = HITBOX_DEFAULT_TRANSP
@@ -126,6 +187,26 @@ local autoBfIgnoreUntil = 0
 local noStunAlwaysActive = NO_STUN_ALWAYS_DEFAULT
 local noStunBtn = nil
 
+--=====================================================================
+-- ACTION GRACE HELPER
+--=====================================================================
+
+local function isLikelyInAction()
+    local char = player.Character
+    if not char then return false end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        local vel = hrp.AssemblyLinearVelocity
+        if vel and vel.Magnitude > ACTION_VELOCITY_MIN then
+            return true
+        end
+    end
+    if (os.clock() - lastActionKeyTime) < ACTION_KEY_GRACE then
+        return true
+    end
+    return false
+end
+
 print("[ButuzHub] Скрипт запущен")
 
 --=====================================================================
@@ -139,23 +220,78 @@ if oldGui then oldGui:Destroy() end
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "ButuzHub_Gui"
 screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = playerGui
+
+-- Фон-кот внутри Frame. Возвращает true, если кот реально применён.
+local function applyCatBackground(frame, cornerRadius)
+    frame.ClipsDescendants = true
+
+    local hasCat = GUI_BG_IMAGE
+        and GUI_BG_IMAGE ~= ""
+        and GUI_BG_IMAGE ~= "rbxassetid://0"
+
+    if not hasCat then
+        -- Кота нет — оставляем обычную тёмную панель
+        frame.BackgroundTransparency = 0.05
+        return false
+    end
+
+    -- Панель прозрачная, чтобы кот был виден
+    frame.BackgroundTransparency = 1
+
+    local bg = Instance.new("ImageLabel")
+    bg.Name = "CatBackground"
+    bg.Size = UDim2.new(1, 0, 1, 0)
+    bg.Position = UDim2.new(0, 0, 0, 0)
+    bg.BackgroundTransparency = 1
+    bg.BorderSizePixel = 0
+    bg.Image = GUI_BG_IMAGE
+    bg.ScaleType = Enum.ScaleType.Crop
+    bg.ImageTransparency = GUI_BG_TRANSPARENCY
+    bg.ZIndex = 1
+    bg.Parent = frame
+
+    local bgCorner = Instance.new("UICorner")
+    bgCorner.CornerRadius = UDim.new(0, cornerRadius)
+    bgCorner.Parent = bg
+
+    -- Затемнение поверх кота
+    local overlay = Instance.new("Frame")
+    overlay.Name = "BgOverlay"
+    overlay.Size = UDim2.new(1, 0, 1, 0)
+    overlay.Position = UDim2.new(0, 0, 0, 0)
+    overlay.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
+    overlay.BackgroundTransparency = GUI_BG_DARK_OVERLAY
+    overlay.BorderSizePixel = 0
+    overlay.ZIndex = 2
+    overlay.Parent = frame
+
+    local ovCorner = Instance.new("UICorner")
+    ovCorner.CornerRadius = UDim.new(0, cornerRadius)
+    ovCorner.Parent = overlay
+
+    return true
+end
 
 local panel = Instance.new("Frame")
 panel.Size = UDim2.new(0, 260, 0, 420)
 panel.Position = UDim2.new(0, 20, 0.5, -210)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-panel.BackgroundTransparency = 0.1
+panel.BackgroundTransparency = 0.05
 panel.BorderSizePixel = 0
 panel.ZIndex = 2
 panel.Parent = screenGui
 Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 10)
+applyCatBackground(panel, 10)
 
 local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, 0, 0, 30)
 title.BackgroundTransparency = 1
 title.Text = "⚡ ButuzHub"
 title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.TextStrokeTransparency = 0.35
+title.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
 title.ZIndex = 3
@@ -189,6 +325,7 @@ local function makeButton(text, y, h)
     b.Size = UDim2.new(1, -20, 0, h or 34)
     b.Position = UDim2.new(0, 10, 0, y)
     b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    b.BackgroundTransparency = 0.05
     b.BorderSizePixel = 0
     b.Text = text
     b.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -213,7 +350,9 @@ autoBfLabel.Size = UDim2.new(1, -20, 0, 16)
 autoBfLabel.Position = UDim2.new(0, 10, 0, 258)
 autoBfLabel.BackgroundTransparency = 1
 autoBfLabel.Text = "AUTO BF: idle"
-autoBfLabel.TextColor3 = Color3.fromRGB(255, 160, 80)
+autoBfLabel.TextColor3 = Color3.fromRGB(255, 180, 100)
+autoBfLabel.TextStrokeTransparency = 0.4
+autoBfLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 autoBfLabel.Font = Enum.Font.Gotham
 autoBfLabel.TextSize = 10
 autoBfLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -225,7 +364,9 @@ speedLabel.Size = UDim2.new(1, -20, 0, 18)
 speedLabel.Position = UDim2.new(0, 10, 0, 278)
 speedLabel.BackgroundTransparency = 1
 speedLabel.Text = "Speed: " .. baseSpeed
-speedLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+speedLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+speedLabel.TextStrokeTransparency = 0.4
+speedLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 speedLabel.Font = Enum.Font.Gotham
 speedLabel.TextSize = 12
 speedLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -236,6 +377,7 @@ local speedBar = Instance.new("Frame")
 speedBar.Size = UDim2.new(1, -20, 0, 18)
 speedBar.Position = UDim2.new(0, 10, 0, 298)
 speedBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+speedBar.BackgroundTransparency = 0.1
 speedBar.BorderSizePixel = 0
 speedBar.ZIndex = 3
 speedBar.Parent = panel
@@ -272,7 +414,9 @@ attachLabel.Size = UDim2.new(1, -20, 0, 18)
 attachLabel.Position = UDim2.new(0, 10, 0, 322)
 attachLabel.BackgroundTransparency = 1
 attachLabel.Text = "TP Attach: -"
-attachLabel.TextColor3 = Color3.fromRGB(255, 190, 120)
+attachLabel.TextColor3 = Color3.fromRGB(255, 200, 140)
+attachLabel.TextStrokeTransparency = 0.4
+attachLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 attachLabel.Font = Enum.Font.Gotham
 attachLabel.TextSize = 11
 attachLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -284,7 +428,9 @@ aimLabel.Size = UDim2.new(1, -20, 0, 18)
 aimLabel.Position = UDim2.new(0, 10, 0, 342)
 aimLabel.BackgroundTransparency = 1
 aimLabel.Text = "Aim: -"
-aimLabel.TextColor3 = Color3.fromRGB(120, 220, 160)
+aimLabel.TextColor3 = Color3.fromRGB(140, 230, 180)
+aimLabel.TextStrokeTransparency = 0.4
+aimLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 aimLabel.Font = Enum.Font.Gotham
 aimLabel.TextSize = 11
 aimLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -296,7 +442,9 @@ hint.Size = UDim2.new(1, -20, 0, 48)
 hint.Position = UDim2.new(0, 10, 0, 364)
 hint.BackgroundTransparency = 1
 hint.Text = "E — fly | Shift — boost | T — TP Behind\nAUTO BF: ON → жми 3 | NO-STUN — кнопка\nESP / Hitbox — кнопками"
-hint.TextColor3 = Color3.fromRGB(150, 150, 160)
+hint.TextColor3 = Color3.fromRGB(200, 200, 215)
+hint.TextStrokeTransparency = 0.45
+hint.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 hint.Font = Enum.Font.Gotham
 hint.TextSize = 10
 hint.TextWrapped = true
@@ -311,18 +459,21 @@ hitboxPanel = Instance.new("Frame")
 hitboxPanel.Size = UDim2.new(0, 230, 0, 300)
 hitboxPanel.Position = UDim2.new(0, 290, 0.5, -150)
 hitboxPanel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-hitboxPanel.BackgroundTransparency = 0.1
+hitboxPanel.BackgroundTransparency = 0.05
 hitboxPanel.BorderSizePixel = 0
 hitboxPanel.Visible = false
 hitboxPanel.ZIndex = 20
 hitboxPanel.Parent = screenGui
 Instance.new("UICorner", hitboxPanel).CornerRadius = UDim.new(0, 10)
+applyCatBackground(hitboxPanel, 10)
 
 local hbTitle = Instance.new("TextLabel")
 hbTitle.Size = UDim2.new(1, 0, 0, 24)
 hbTitle.BackgroundTransparency = 1
 hbTitle.Text = "HITBOX EXPANDER"
 hbTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+hbTitle.TextStrokeTransparency = 0.35
+hbTitle.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 hbTitle.Font = Enum.Font.GothamBold
 hbTitle.TextSize = 12
 hbTitle.ZIndex = 21
@@ -333,7 +484,9 @@ hitboxSizeLabel.Size = UDim2.new(1, -20, 0, 16)
 hitboxSizeLabel.Position = UDim2.new(0, 10, 0, 26)
 hitboxSizeLabel.BackgroundTransparency = 1
 hitboxSizeLabel.Text = "Size: " .. hitboxSize
-hitboxSizeLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+hitboxSizeLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+hitboxSizeLabel.TextStrokeTransparency = 0.4
+hitboxSizeLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 hitboxSizeLabel.Font = Enum.Font.Gotham
 hitboxSizeLabel.TextSize = 11
 hitboxSizeLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -344,6 +497,7 @@ local hbSizeBar = Instance.new("Frame")
 hbSizeBar.Size = UDim2.new(1, -20, 0, 14)
 hbSizeBar.Position = UDim2.new(0, 10, 0, 42)
 hbSizeBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+hbSizeBar.BackgroundTransparency = 0.1
 hbSizeBar.BorderSizePixel = 0
 hbSizeBar.ZIndex = 21
 hbSizeBar.Parent = hitboxPanel
@@ -380,7 +534,9 @@ hitboxTranspLabel.Size = UDim2.new(1, -20, 0, 16)
 hitboxTranspLabel.Position = UDim2.new(0, 10, 0, 60)
 hitboxTranspLabel.BackgroundTransparency = 1
 hitboxTranspLabel.Text = string.format("Transparency: %.2f", hitboxTransparency)
-hitboxTranspLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+hitboxTranspLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+hitboxTranspLabel.TextStrokeTransparency = 0.4
+hitboxTranspLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 hitboxTranspLabel.Font = Enum.Font.Gotham
 hitboxTranspLabel.TextSize = 11
 hitboxTranspLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -391,6 +547,7 @@ local hbTranspBar = Instance.new("Frame")
 hbTranspBar.Size = UDim2.new(1, -20, 0, 14)
 hbTranspBar.Position = UDim2.new(0, 10, 0, 76)
 hbTranspBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+hbTranspBar.BackgroundTransparency = 0.1
 hbTranspBar.BorderSizePixel = 0
 hbTranspBar.ZIndex = 21
 hbTranspBar.Parent = hitboxPanel
@@ -426,6 +583,7 @@ local allOnBtn = Instance.new("TextButton")
 allOnBtn.Size = UDim2.new(0.48, -5, 0, 24)
 allOnBtn.Position = UDim2.new(0, 10, 0, 96)
 allOnBtn.BackgroundColor3 = Color3.fromRGB(40, 120, 60)
+allOnBtn.BackgroundTransparency = 0.05
 allOnBtn.BorderSizePixel = 0
 allOnBtn.Text = "ALL ON"
 allOnBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -440,6 +598,7 @@ local allOffBtn = Instance.new("TextButton")
 allOffBtn.Size = UDim2.new(0.48, -5, 0, 24)
 allOffBtn.Position = UDim2.new(0.52, 0, 0, 96)
 allOffBtn.BackgroundColor3 = Color3.fromRGB(140, 40, 40)
+allOffBtn.BackgroundTransparency = 0.05
 allOffBtn.BorderSizePixel = 0
 allOffBtn.Text = "ALL OFF"
 allOffBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -569,6 +728,7 @@ local function addPlayerRow(targetPlayer)
     local row = Instance.new("Frame")
     row.Size = UDim2.new(1, 0, 0, 26)
     row.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+    row.BackgroundTransparency = 0.15
     row.BorderSizePixel = 0
     row.ZIndex = 23
     row.Parent = hitboxListFrame
@@ -580,6 +740,8 @@ local function addPlayerRow(targetPlayer)
     nameLabel.BackgroundTransparency = 1
     nameLabel.Text = targetPlayer.Name
     nameLabel.TextColor3 = Color3.fromRGB(230, 230, 240)
+    nameLabel.TextStrokeTransparency = 0.4
+    nameLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     nameLabel.Font = Enum.Font.Gotham
     nameLabel.TextSize = 12
     nameLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -749,7 +911,7 @@ local function stopAllAnimations()
 end
 
 --=====================================================================
--- NO-STUN (общая функция) — [DASH-SAFE]
+-- NO-STUN (общая функция) — [DASH-SAFE + ACTION-GRACE]
 --=====================================================================
 
 local OWN_MOVER_NAMES = {
@@ -758,10 +920,6 @@ local OWN_MOVER_NAMES = {
     ["ButuzHub_TpAttachGyro"] = true,
 }
 
--- "Pinning" movers — удерживают в точке (стан). Уничтожаем ВСЕГДА.
--- ВАЖНО: BodyVelocity / LinearVelocity / BodyGyro / AlignOrientation /
--- BodyAngularVelocity / AngularVelocity сюда НЕ входят — их использует
--- dash/способности/fly, и их трогать нельзя.
 local HOSTILE_MOVER_CLASSES = {
     BodyPosition  = true,
     AlignPosition = true,
@@ -771,17 +929,12 @@ local HOSTILE_MOVER_CLASSES = {
     Torque        = true,
 }
 
--- Проверить, является ли мувер "удерживающим" (стан) и подлежит удалению.
--- BodyVelocity / LinearVelocity удаляем ТОЛЬКО если скорость < порога —
--- тогда dash с V=80 не тронут, а заморозка с V=0 снимется.
 local function isHostileMover(obj)
     if not obj then return false end
     if OWN_MOVER_NAMES[obj.Name] then return false end
 
     local cls = obj.ClassName
-    if HOSTILE_MOVER_CLASSES[cls] then
-        return true
-    end
+    if HOSTILE_MOVER_CLASSES[cls] then return true end
 
     if cls == "BodyVelocity" then
         local v = obj.Velocity
@@ -811,6 +964,11 @@ local function applyNoStun(character, allowPlatformStand, destroyMovers)
     local hrp = character:FindFirstChild("HumanoidRootPart")
     if not hum then return end
     if destroyMovers == nil then destroyMovers = true end
+
+    if isLikelyInAction() then
+        if destroyMovers then destroyHostileMovers(hrp) end
+        return
+    end
 
     pcall(function()
         for _, s in ipairs({
@@ -908,7 +1066,7 @@ local function restoreNoStun(character)
 end
 
 --=====================================================================
--- REACTIVE NO-STUN — перехватывает стан в момент возникновения
+-- REACTIVE NO-STUN
 --=====================================================================
 
 local function attachReactiveNoStun(character)
@@ -922,6 +1080,7 @@ local function attachReactiveNoStun(character)
 
     hum:GetPropertyChangedSignal("PlatformStand"):Connect(function()
         if noStunAlwaysActive and not flying and hum.PlatformStand then
+            if isLikelyInAction() then return end
             if NOSTUN_DEBUG then warn("[ButuzHub][NoStun] PlatformStand=true -> reset") end
             hum.PlatformStand = false
         end
@@ -929,6 +1088,7 @@ local function attachReactiveNoStun(character)
 
     hum:GetPropertyChangedSignal("Sit"):Connect(function()
         if noStunAlwaysActive and hum.Sit then
+            if isLikelyInAction() then return end
             if NOSTUN_DEBUG then warn("[ButuzHub][NoStun] Sit=true -> reset") end
             hum.Sit = false
         end
@@ -936,6 +1096,7 @@ local function attachReactiveNoStun(character)
 
     hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
         if noStunAlwaysActive and not flying and hum.WalkSpeed < 16 then
+            if isLikelyInAction() then return end
             if NOSTUN_DEBUG then warn("[ButuzHub][NoStun] WalkSpeed=" .. tostring(hum.WalkSpeed) .. " -> 16") end
             hum.WalkSpeed = 16
         end
@@ -943,11 +1104,13 @@ local function attachReactiveNoStun(character)
 
     hum:GetPropertyChangedSignal("JumpPower"):Connect(function()
         if noStunAlwaysActive and hum.JumpPower < 50 then
+            if isLikelyInAction() then return end
             hum.JumpPower = 50
         end
     end)
     hum:GetPropertyChangedSignal("JumpHeight"):Connect(function()
         if noStunAlwaysActive and hum.JumpHeight < 7.2 then
+            if isLikelyInAction() then return end
             hum.JumpHeight = 7.2
         end
     end)
@@ -957,10 +1120,13 @@ local function attachReactiveNoStun(character)
         if newState == Enum.HumanoidStateType.Physics
            or newState == Enum.HumanoidStateType.Stunned
            or newState == Enum.HumanoidStateType.FallingDown then
+            local inAction = isLikelyInAction()
             if NOSTUN_DEBUG then
-                warn("[ButuzHub][NoStun] State->" .. tostring(newState) .. " (flying=" .. tostring(flying) .. ")")
+                warn("[ButuzHub][NoStun] State->" .. tostring(newState)
+                    .. " (flying=" .. tostring(flying)
+                    .. ", action=" .. tostring(inAction) .. ")")
             end
-            if not flying then
+            if not flying and not inAction then
                 hum:ChangeState(Enum.HumanoidStateType.GettingUp)
             end
         end
@@ -977,7 +1143,6 @@ local function attachReactiveNoStun(character)
             if interesting then
                 task.defer(function()
                     if child and child.Parent then
-                        -- проверяем ещё раз: velocity-мувер мог "разогнаться"
                         if isHostileMover(child) then
                             if NOSTUN_DEBUG then
                                 warn("[ButuzHub][NoStun] Hostile mover " .. cls .. " (" .. child.Name .. ") -> destroy")
@@ -1706,6 +1871,11 @@ end)
 
 UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
+
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        lastActionKeyTime = os.clock()
+    end
+
     if input.KeyCode == TOGGLE_KEY then
         setFlying(not flying)
     elseif input.KeyCode == BOOST_KEY then
@@ -1961,4 +2131,4 @@ if player.Character then
 end
 
 updateGui()
-print("[ButuzHub] Готово: No-Stun DASH-SAFE. Debug=" .. tostring(NOSTUN_DEBUG))
+print("[ButuzHub] Готово: No-Stun DASH-SAFE + ACTION-GRACE + Cat BG. Debug=" .. tostring(NOSTUN_DEBUG))
