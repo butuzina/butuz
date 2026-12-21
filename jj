@@ -5,6 +5,8 @@
 --   [RESPAWN-REMEMBER: attach продолжает лететь даже после смерти]
 -- + Auto Black Flash + No-Stun [DASH-SAFE + ACTION-GRACE]
 -- + Macro Recorder [F6 REC / F7 PLAY / F8 STOP / LOOP]
+--   [REC: CFrame + ВСЕ КЛАВИШИ (скиллы) / PLAY: VIM]
+-- + Attach Speed Slider [10..300]
 -- + Фон GUI (кот) + ESP Settings
 --=====================================================================
 
@@ -42,8 +44,11 @@ local TP_BEHIND_COOLDOWN = 0.5
 local TP_ATTACH_DURATION = 0.5
 local TP_CURSOR_RADIUS   = 80
 
+-- Persistent Attach
 local ATTACH_DISTANCE       = 1.2
 local ATTACH_APPROACH_SPEED = 80
+local ATTACH_MIN_SPEED      = 10
+local ATTACH_MAX_SPEED      = 300
 local ATTACH_ARRIVE_DIST    = 1.5
 
 local AUTO_BF_TRIGGER_KEY   = Enum.KeyCode.Three
@@ -224,10 +229,13 @@ local espPanelToggleBtn
 -- MACRO
 local macroRecording      = false
 local macroPlaying        = false
-local macroFrames         = {}
+local macroFrames         = {}          -- { {t, cf}, ... }
+local macroKeyEvents      = {}          -- { {t, key, down}, ... }
+local macroActiveKeys     = {}          -- keyCode -> true
 local macroStartTime      = 0
 local macroPlayStart      = 0
 local macroPlayIndex      = 1
+local macroKeyPlayIndex   = 1
 local macroPlayLoop       = false
 local macroDuration       = 0
 local macroLastRecordTime = 0
@@ -418,8 +426,8 @@ local function applyCatBackground(frame, cornerRadius)
 end
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 260, 0, 660)
-panel.Position = UDim2.new(0, 20, 0.5, -330)
+panel.Size = UDim2.new(0, 260, 0, 700)
+panel.Position = UDim2.new(0, 20, 0.5, -350)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
 panel.BackgroundTransparency = 0.05
 panel.BorderSizePixel = 0
@@ -559,11 +567,19 @@ makeSlider(panel, 472, {
     onChange = function(v) persistentAttachDist = v end,
 })
 
+-- ATTACH SPEED SLIDER (НОВОЕ)
+makeSlider(panel, 514, {
+    value = ATTACH_APPROACH_SPEED, min = ATTACH_MIN_SPEED, max = ATTACH_MAX_SPEED,
+    barColor = Color3.fromRGB(255, 180, 60),
+    format = function(v) return "Attach Speed: " .. v end,
+    onChange = function(v) ATTACH_APPROACH_SPEED = v end,
+})
+
 local hint = Instance.new("TextLabel")
 hint.Size = UDim2.new(1, -20, 0, 48)
-hint.Position = UDim2.new(0, 10, 0, 518)
+hint.Position = UDim2.new(0, 10, 0, 560)
 hint.BackgroundTransparency = 1
-hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro | Attach из PLAYER LIST"
+hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro (позиция + скиллы)\nAttach — PLAYER LIST | Attach Speed — слайдер"
 hint.TextColor3 = Color3.fromRGB(200, 200, 215)
 hint.TextStrokeTransparency = 0.45
 hint.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
@@ -573,8 +589,8 @@ hint.TextWrapped = true
 hint.ZIndex = 3
 hint.Parent = panel
 
-espSettingsBtn = makeButton("⚙ ESP SETTINGS", 574, 32)
-macroBtn       = makeButton("🎬 MACRO RECORDER", 612, 32)
+espSettingsBtn = makeButton("⚙ ESP SETTINGS", 612, 32)
+macroBtn       = makeButton("🎬 MACRO RECORDER", 650, 32)
 
 --=====================================================================
 -- PLAYER LIST PANEL
@@ -808,7 +824,7 @@ end
 --=====================================================================
 
 macroPanel = Instance.new("Frame")
-macroPanel.Size = UDim2.new(0, 240, 0, 270)
+macroPanel.Size = UDim2.new(0, 240, 0, 290)
 macroPanel.Position = UDim2.new(0, 810, 0.5, 220)
 macroPanel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
 macroPanel.BackgroundTransparency = 0.05
@@ -858,7 +874,7 @@ local macroStopBtn = makeMacroBtn("■ STOP (F8)", 0.0, 74, 0.48, 30, Color3.fro
 macroLoopBtn        = makeMacroBtn("LOOP: OFF",   0.5, 74, 0.48, 30, Color3.fromRGB(60, 60, 70))
 
 macroStatusLabel = Instance.new("TextLabel")
-macroStatusLabel.Size = UDim2.new(1, -20, 0, 18)
+macroStatusLabel.Size = UDim2.new(1, -20, 0, 34)
 macroStatusLabel.Position = UDim2.new(0, 10, 0, 112)
 macroStatusLabel.BackgroundTransparency = 1
 macroStatusLabel.Text = "Macro: empty"
@@ -868,14 +884,15 @@ macroStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 macroStatusLabel.Font = Enum.Font.Gotham
 macroStatusLabel.TextSize = 11
 macroStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+macroStatusLabel.TextWrapped = true
 macroStatusLabel.ZIndex = 52
 macroStatusLabel.Parent = macroPanel
 
 local macroInfo = Instance.new("TextLabel")
-macroInfo.Size = UDim2.new(1, -20, 0, 120)
-macroInfo.Position = UDim2.new(0, 10, 0, 134)
+macroInfo.Size = UDim2.new(1, -20, 0, 130)
+macroInfo.Position = UDim2.new(0, 10, 0, 152)
 macroInfo.BackgroundTransparency = 1
-macroInfo.Text = "Как использовать:\n• F6 — начать/остановить запись\n• F7 — воспроизвести макро\n• F8 — остановить воспроизведение\n• LOOP — повторять по кругу\nЗаписывается CFrame полёта (HRP)\nс ~20 fps. Совместимо с Fly и TP."
+macroInfo.Text = "Как использовать:\n• F6 — запись (CFrame + все клавиши)\n• F7 — воспроизведение\n• F8 — остановить\n• LOOP — повтор по кругу\n\nЗаписывается позиция/поворот HRP\nи ВСЕ нажатия клавиш (скиллы 1-4,\nатаки, способности и т.д.).\nВо время проигрывания ручные\nдействия заблокированы."
 macroInfo.TextColor3 = Color3.fromRGB(180, 180, 200)
 macroInfo.TextStrokeTransparency = 0.5
 macroInfo.Font = Enum.Font.Gotham
@@ -886,7 +903,7 @@ macroInfo.ZIndex = 52
 macroInfo.Parent = macroPanel
 
 --=====================================================================
--- PERSISTENT ATTACH (безопасное обнуление муверов)
+-- PERSISTENT ATTACH
 --=====================================================================
 
 local function stopPersistentAttach(clearRemember)
@@ -1800,7 +1817,7 @@ local function teleportBehindAimedPlayer()
 end
 
 --=====================================================================
--- MACRO (функции)
+-- MACRO — вспомогательные функции
 --=====================================================================
 
 local function setMacroStatus(text)
@@ -1828,26 +1845,55 @@ local function updateMacroButtons()
     end
 end
 
+-- Отправка клавиши через VirtualInputManager (доходит до игры)
+local function macroSendKey(keyCode, down)
+    local VIM = game:GetService("VirtualInputManager")
+    if VIM then
+        pcall(function()
+            VIM:SendKeyEvent(down, keyCode, false, game)
+        end)
+        return
+    end
+    if down and keypress then
+        pcall(function() keypress(keyCode) end)
+    elseif not down and keyrelease then
+        pcall(function() keyrelease(keyCode) end)
+    end
+end
+
+local function releaseAllMacroKeys()
+    for keyCode, _ in pairs(macroActiveKeys) do
+        macroSendKey(keyCode, false)
+    end
+    macroActiveKeys = {}
+end
+
 local function stopMacroRecording()
     if not macroRecording then return end
     macroRecording = false
-    if #macroFrames > 0 then
-        macroDuration = macroFrames[#macroFrames].t
-    end
-    setMacroStatus(string.format("Macro: %d frames, %.2fs (ready)", #macroFrames, macroDuration))
+    local lastPosT = #macroFrames > 0 and macroFrames[#macroFrames].t or 0
+    local lastKeyT = #macroKeyEvents > 0 and macroKeyEvents[#macroKeyEvents].t or 0
+    macroDuration = math.max(lastPosT, lastKeyT)
+    setMacroStatus(string.format("Macro: %d pos, %d keys, %.2fs (ready)",
+        #macroFrames, #macroKeyEvents, macroDuration))
     updateMacroButtons()
-    print(string.format("[ButuzHub] Macro REC stopped: %d frames, %.2fs", #macroFrames, macroDuration))
+    print(string.format("[ButuzHub] Macro REC stopped: %d pos, %d keys, %.2fs",
+        #macroFrames, #macroKeyEvents, macroDuration))
 end
 
 local function startMacroRecording()
-    if macroPlaying then return end
+    if macroPlaying then stopMacroPlayback() end
     if persistentAttachActive then stopPersistentAttach(true) end
     if tpAttachActive then stopTpAttach() end
     macroFrames = {}
+    macroKeyEvents = {}
+    macroActiveKeys = {}
     macroRecording = true
     macroStartTime = os.clock()
     macroLastRecordTime = 0
     macroDuration = 0
+    macroPlayIndex = 1
+    macroKeyPlayIndex = 1
     setMacroStatus("Macro: REC...")
     updateMacroButtons()
     print("[ButuzHub] Macro REC started")
@@ -1856,7 +1902,9 @@ end
 local function stopMacroPlayback()
     if not macroPlaying then return end
     macroPlaying = false
+    releaseAllMacroKeys()
     macroPlayIndex = 1
+    macroKeyPlayIndex = 1
     local character = player.Character
     local hum = character and character:FindFirstChildOfClass("Humanoid")
     if hum then
@@ -1866,13 +1914,14 @@ local function stopMacroPlayback()
     if bodyVelocity and bodyVelocity.Parent then
         pcall(function() bodyVelocity.Velocity = Vector3.zero end)
     end
-    setMacroStatus(string.format("Macro: %d frames, %.2fs (stopped)", #macroFrames, macroDuration))
+    setMacroStatus(string.format("Macro: %d pos, %d keys, %.2fs (stopped)",
+        #macroFrames, #macroKeyEvents, macroDuration))
     updateMacroButtons()
     print("[ButuzHub] Macro PLAY stopped")
 end
 
 local function startMacroPlayback()
-    if #macroFrames == 0 then
+    if #macroFrames == 0 and #macroKeyEvents == 0 then
         setMacroStatus("Macro: empty — record first!")
         return
     end
@@ -1884,9 +1933,12 @@ local function startMacroPlayback()
     macroPlaying = true
     macroPlayStart = os.clock()
     macroPlayIndex = 1
+    macroKeyPlayIndex = 1
+    macroActiveKeys = {}
     setMacroStatus("Macro: PLAY...")
     updateMacroButtons()
-    print("[ButuzHub] Macro PLAY started: " .. #macroFrames .. " frames, " .. string.format("%.2fs", macroDuration))
+    print("[ButuzHub] Macro PLAY started: " .. #macroFrames .. " pos, "
+        .. #macroKeyEvents .. " keys, " .. string.format("%.2fs", macroDuration))
 end
 
 macroRecBtn.MouseButton1Click:Connect(function()
@@ -2620,14 +2672,48 @@ end)
 refreshEspPanelButtons()
 
 --=====================================================================
--- INPUT
+-- INPUT (с записью клавиш в макро)
 --=====================================================================
 
 UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
+
     if input.UserInputType == Enum.UserInputType.Keyboard then
         lastActionKeyTime = os.clock()
+        if macroRecording
+           and input.KeyCode ~= Enum.KeyCode.F6
+           and input.KeyCode ~= Enum.KeyCode.F7
+           and input.KeyCode ~= Enum.KeyCode.F8 then
+            table.insert(macroKeyEvents, {
+                t = os.clock() - macroStartTime,
+                key = input.KeyCode,
+                down = true,
+            })
+        end
     end
+
+    -- F8 всегда работает (стоп)
+    if input.KeyCode == Enum.KeyCode.F8 then
+        if macroRecording then stopMacroRecording() end
+        if macroPlaying then stopMacroPlayback() end
+        return
+    end
+
+    -- F7 всегда работает (старт/стоп PLAY)
+    if input.KeyCode == Enum.KeyCode.F7 then
+        if macroPlaying then stopMacroPlayback() else startMacroPlayback() end
+        return
+    end
+
+    -- F6 всегда работает (старт/стоп REC)
+    if input.KeyCode == Enum.KeyCode.F6 then
+        if macroRecording then stopMacroRecording() else startMacroRecording() end
+        return
+    end
+
+    -- Во время проигрывания блокируем ручные действия
+    if macroPlaying then return end
+
     if input.KeyCode == TOGGLE_KEY then
         setFlying(not flying)
     elseif input.KeyCode == BOOST_KEY then
@@ -2638,17 +2724,22 @@ UserInputService.InputBegan:Connect(function(input, gp)
         if autoBlackFlashActive and os.clock() >= autoBfIgnoreUntil then
             triggerAutoBlackFlash()
         end
-    elseif input.KeyCode == Enum.KeyCode.F6 then
-        if macroRecording then stopMacroRecording() else startMacroRecording() end
-    elseif input.KeyCode == Enum.KeyCode.F7 then
-        if macroPlaying then stopMacroPlayback() else startMacroPlayback() end
-    elseif input.KeyCode == Enum.KeyCode.F8 then
-        if macroRecording then stopMacroRecording() end
-        if macroPlaying then stopMacroPlayback() end
     end
 end)
 
 UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Keyboard and macroRecording then
+        if input.KeyCode ~= Enum.KeyCode.F6
+           and input.KeyCode ~= Enum.KeyCode.F7
+           and input.KeyCode ~= Enum.KeyCode.F8 then
+            table.insert(macroKeyEvents, {
+                t = os.clock() - macroStartTime,
+                key = input.KeyCode,
+                down = false,
+            })
+        end
+    end
+    if macroPlaying then return end
     if input.KeyCode == BOOST_KEY then boosting = false end
 end)
 
@@ -2656,6 +2747,9 @@ pcall(function()
     ContextActionService:BindActionAtPriority(
         "ButuzHub_AutoBF_Trigger",
         function(actionName, inputState, inputObject)
+            if macroPlaying then
+                return Enum.ContextActionResult.Pass
+            end
             if inputState == Enum.UserInputState.Begin
                and inputObject.KeyCode == AUTO_BF_TRIGGER_KEY
                and autoBlackFlashActive
@@ -2675,7 +2769,7 @@ end)
 --=====================================================================
 
 RunService.Stepped:Connect(function()
-    if not (noStunAlwaysActive or (NOSTUN_IN_FLIGHT and flying)) then return end
+    if not (noStunAlwaysActive or (NOSTUN_IN_FLIGHT and flying) or macroPlaying) then return end
     local character = player.Character
     if not character then return end
 
@@ -2701,7 +2795,7 @@ end)
 --=====================================================================
 
 RunService.RenderStepped:Connect(function(dt)
-    -- 0) MACRO RECORDING
+    -- 0) MACRO RECORDING (позиция)
     if macroRecording then
         local now = os.clock()
         if now - macroLastRecordTime >= MACRO_RECORD_INTERVAL then
@@ -2717,7 +2811,7 @@ RunService.RenderStepped:Connect(function(dt)
         end
     end
 
-    -- 0.5) MACRO PLAYBACK (приоритет выше Fly / TP / Attach)
+    -- 0.5) MACRO PLAYBACK
     if macroPlaying then
         local character = player.Character
         local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -2729,45 +2823,77 @@ RunService.RenderStepped:Connect(function(dt)
 
         local elapsed = os.clock() - macroPlayStart
 
-        while macroPlayIndex < #macroFrames and macroFrames[macroPlayIndex].t <= elapsed do
-            macroPlayIndex += 1
-        end
-
-        if macroPlayIndex > #macroFrames then
+        -- Проверка конца макро
+        if elapsed >= macroDuration then
             if macroPlayLoop then
+                releaseAllMacroKeys()
                 macroPlayStart = os.clock()
                 macroPlayIndex = 1
+                macroKeyPlayIndex = 1
+                elapsed = os.clock() - macroPlayStart
             else
                 stopMacroPlayback()
                 return
             end
         end
 
-        local curr = macroFrames[macroPlayIndex]
-        local prev = (macroPlayIndex > 1) and macroFrames[macroPlayIndex - 1] or curr
-        local t0, t1 = prev.t, curr.t
-        local alpha = (t1 > t0) and math.clamp((elapsed - t0) / (t1 - t0), 0, 1) or 0
-
-        local targetPos = prev.cf.Position:Lerp(curr.cf.Position, alpha)
-        local look = prev.cf.LookVector:Lerp(curr.cf.LookVector, alpha)
-        if look.Magnitude > 0.001 then look = look.Unit else look = curr.cf.LookVector end
-        local targetCF = CFrame.lookAt(targetPos, targetPos + look)
-
-        hum.AutoRotate = false
-        hum.PlatformStand = true
-        hrp.Anchored = false
-
-        ensureMovers(hrp)
-
-        local diff = targetPos - hrp.Position
-        local dist = diff.Magnitude
-        if dist > 0.05 then
-            local speed = math.min(dist * 15, 500)
-            bodyVelocity.Velocity = diff.Unit * speed
-        else
-            bodyVelocity.Velocity = Vector3.zero
+        -- Продвижение позиции
+        while macroPlayIndex < #macroFrames and macroFrames[macroPlayIndex].t <= elapsed do
+            macroPlayIndex += 1
         end
-        bodyGyro.CFrame = targetCF
+
+        -- Продвижение клавиш (реплей скиллов)
+        while macroKeyPlayIndex <= #macroKeyEvents
+              and macroKeyEvents[macroKeyPlayIndex].t <= elapsed do
+            local ev = macroKeyEvents[macroKeyPlayIndex]
+            macroSendKey(ev.key, ev.down)
+            if ev.down then
+                macroActiveKeys[ev.key] = true
+            else
+                macroActiveKeys[ev.key] = nil
+            end
+            macroKeyPlayIndex += 1
+        end
+
+        -- Позиция (интерполяция)
+        if #macroFrames > 0 then
+            local curr, prev, alpha
+            if macroPlayIndex > #macroFrames then
+                curr = macroFrames[#macroFrames]
+                prev = curr
+                alpha = 0
+            else
+                curr = macroFrames[macroPlayIndex]
+                prev = (macroPlayIndex > 1) and macroFrames[macroPlayIndex - 1] or curr
+                local t0, t1 = prev.t, curr.t
+                alpha = (t1 > t0) and math.clamp((elapsed - t0) / (t1 - t0), 0, 1) or 0
+            end
+
+            local targetPos = prev.cf.Position:Lerp(curr.cf.Position, alpha)
+            local look = prev.cf.LookVector:Lerp(curr.cf.LookVector, alpha)
+            if look.Magnitude > 0.001 then look = look.Unit else look = curr.cf.LookVector end
+            local targetCF = CFrame.lookAt(targetPos, targetPos + look)
+
+            hum.AutoRotate = false
+            hum.PlatformStand = true
+            hrp.Anchored = false
+
+            ensureMovers(hrp)
+
+            local diff = targetPos - hrp.Position
+            local dist = diff.Magnitude
+            if dist > 0.05 then
+                local speed = math.min(dist * 15, 500)
+                bodyVelocity.Velocity = diff.Unit * speed
+            else
+                bodyVelocity.Velocity = Vector3.zero
+            end
+            bodyGyro.CFrame = targetCF
+        else
+            -- Только клавиши, без позиции
+            hum.AutoRotate = false
+            hum.PlatformStand = true
+        end
 
         return
     end
@@ -3112,4 +3238,4 @@ end
 
 refreshPlayerList()
 updateGui()
-print("[ButuzHub] Готово: Speed 500 + Attach respawn-safe + спина к цели + Macro Recorder. Debug=" .. tostring(NOSTUN_DEBUG))
+print("[ButuzHub] Готово: Speed 500 + Attach respawn-safe + спина к цели + Macro (позиция+скиллы) + Attach Speed slider. Debug=" .. tostring(NOSTUN_DEBUG))
