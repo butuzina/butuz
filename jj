@@ -1,11 +1,14 @@
 --=====================================================================
--- ButuzHub — JJS Flight + Cyan ESP + 0.2 Loop + FOV + NoStun + Hitbox
--- + TP Behind (с разворотом камеры и персонажа в спину цели)
+-- ButuzHub — JJS Flight + Cyan ESP + FOV + NoStun + Hitbox
+-- + TP Behind (0.5s attach, камера не меняется)
+-- + Auto Black Flash (кнопка в GUI, фикс. задержка 0.37с)
+-- + No-Stun (постоянный, отдельная кнопка)
 --=====================================================================
 
 local Players          = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService       = game:GetService("RunService")
+local ContextActionService = game:GetService("ContextActionService")
 
 local player = Players.LocalPlayer
 
@@ -30,35 +33,38 @@ local FOV_BOOST        = 95
 local FOV_LERP_SPEED   = 8
 local NOSTUN_IN_FLIGHT = true
 
--- TP Behind
+-- TP Behind + Attach
 local TP_BEHIND_DISTANCE = 3.5
-local TP_BEHIND_COOLDOWN = 0.25
-local TP_CAM_FORCE_TIME  = 0.25 -- сколько держим камеру направленной в спину
+local TP_BEHIND_COOLDOWN = 0.5
+local TP_ATTACH_DURATION = 0.5
 
--- 0.2 Domain Loop
-local DOMAIN_AUTO_KEYS = true
-local AWAKEN_DELAY     = 0.15
-local DOMAIN_CAST_WAIT = 0.05
-local DOMAIN_DURATION  = 0.2
-local DOMAIN_END_BUFFER= 0.10
-local LOOP_DELAY       = 0.05
-local DOMAIN_Y_OFFSET  = 0.5
-local DOMAIN_TOUCH     = true
+-- AUTO BLACK FLASH (Yuji)
+local AUTO_BF_TRIGGER_KEY   = Enum.KeyCode.Three
+local AUTO_BF_KEY           = Enum.KeyCode.Three
+local AUTO_BF_DELAY         = 0.37
+local AUTO_BF_IGNORE_WINDOW = 0.15
+
+-- NO-STUN (постоянный, отдельная кнопка)
+local NO_STUN_ALWAYS_DEFAULT = false
 
 -- ESP
-local ESP_OUTLINE_COLOR = Color3.fromRGB(0, 200, 255)
-local ESP_OUTLINE_SIZE  = 3
-local ESP_NAME_COLOR    = Color3.fromRGB(180, 230, 255)
+local ESP_OUTLINE_COLOR   = Color3.fromRGB(0, 200, 255)
+local ESP_OUTLINE_SIZE    = 3
+local ESP_NAME_COLOR      = Color3.fromRGB(180, 230, 255)
+local ESP_PART_TRANSP     = 0.55
+local ESP_PART_PAD        = 0.06
+local ESP_USE_HIGHLIGHT   = true
+local ESP_USE_BOX_PARTS   = true
 local FREE_HIGHLIGHT_LIMIT = true
 
--- HITBOX EXPANDER (Safe Cube)
-local HITBOX_MIN_SIZE      = 5
-local HITBOX_MAX_SIZE      = 40
-local HITBOX_DEFAULT_SIZE  = 16
-local HITBOX_DEFAULT_TRANSP= 0.8
-local HITBOX_VISUAL_COLOR  = Color3.fromRGB(255, 255, 255)
-local HITBOX_USE_RAYCAST   = false
-local HITBOX_USE_TOUCH     = true
+-- HITBOX EXPANDER
+local HITBOX_MIN_SIZE       = 5
+local HITBOX_MAX_SIZE       = 40
+local HITBOX_DEFAULT_SIZE   = 16
+local HITBOX_DEFAULT_TRANSP = 0.8
+local HITBOX_VISUAL_COLOR   = Color3.fromRGB(255, 255, 255)
+local HITBOX_USE_RAYCAST    = false
+local HITBOX_USE_TOUCH      = true
 
 -- === СТАРЫЕ АНИМАЦИИ ПОЛЁТА (R6) ===
 local ANIM_HOVER = "rbxassetid://616111295"
@@ -69,8 +75,6 @@ local ANIM_FLY   = ANIM_BOOST
 local flying           = false
 local boosting         = false
 local espEnabled       = false
-local domainLoopActive = false
-local domainRunning    = false
 local baseSpeed        = DEFAULT_SPEED
 local currentVelocity  = Vector3.zero
 local bodyVelocity     = nil
@@ -80,7 +84,6 @@ local animCache        = {}
 local espEntries       = {}
 local espGuiFolder     = nil
 local espAdornFolder   = nil
-local loopThread       = nil
 local baseFov          = nil
 local rubberbandTimer  = 0
 local lastFlyPos       = nil
@@ -99,7 +102,22 @@ local hitboxTranspLabel  = nil
 
 local lastTpTime = 0
 local aimLabel = nil
-local cameraForceConn = nil
+local attachLabel = nil
+
+local tpAttachActive = false
+local tpAttachTarget = nil
+local tpAttachEndTime = 0
+local tpAttachGyro = nil
+local tpAttachSavedAutoRotate = true
+
+local autoBlackFlashActive = false
+local autoBfRunning = false
+local autoBfBtn = nil
+local autoBfLabel = nil
+local autoBfIgnoreUntil = 0
+
+local noStunAlwaysActive = NO_STUN_ALWAYS_DEFAULT
+local noStunBtn = nil
 
 print("[ButuzHub] Скрипт запущен")
 
@@ -117,8 +135,8 @@ screenGui.ResetOnSpawn = false
 screenGui.Parent = playerGui
 
 local panel = Instance.new("Frame")
-panel.Size = UDim2.new(0, 260, 0, 390)
-panel.Position = UDim2.new(0, 20, 0.5, -195)
+panel.Size = UDim2.new(0, 260, 0, 420)
+panel.Position = UDim2.new(0, 20, 0.5, -210)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
 panel.BackgroundTransparency = 0.1
 panel.BorderSizePixel = 0
@@ -176,15 +194,28 @@ local function makeButton(text, y, h)
     return b
 end
 
-local toggleBtn   = makeButton("FLY: OFF", 34)
-local espBtn      = makeButton("ESP: OFF", 72)
-local domainBtn   = makeButton("0.2 DOMAIN LOOP: OFF", 110)
-local hitboxBtn   = makeButton("HITBOX EXPANDER", 148)
-local tpBehindBtn = makeButton("TP BEHIND", 186)
+local toggleBtn   = makeButton("FLY: OFF", 34, 34)
+local espBtn      = makeButton("ESP: OFF", 72, 34)
+local hitboxBtn   = makeButton("HITBOX EXPANDER", 110, 34)
+local tpBehindBtn = makeButton("TP BEHIND (T)", 148, 34)
+autoBfBtn         = makeButton("AUTO BLACK FLASH: OFF", 186, 30)
+noStunBtn         = makeButton("NO-STUN: OFF", 222, 30)
+
+autoBfLabel = Instance.new("TextLabel")
+autoBfLabel.Size = UDim2.new(1, -20, 0, 16)
+autoBfLabel.Position = UDim2.new(0, 10, 0, 258)
+autoBfLabel.BackgroundTransparency = 1
+autoBfLabel.Text = "AUTO BF: idle"
+autoBfLabel.TextColor3 = Color3.fromRGB(255, 160, 80)
+autoBfLabel.Font = Enum.Font.Gotham
+autoBfLabel.TextSize = 10
+autoBfLabel.TextXAlignment = Enum.TextXAlignment.Left
+autoBfLabel.ZIndex = 3
+autoBfLabel.Parent = panel
 
 local speedLabel = Instance.new("TextLabel")
 speedLabel.Size = UDim2.new(1, -20, 0, 18)
-speedLabel.Position = UDim2.new(0, 10, 0, 228)
+speedLabel.Position = UDim2.new(0, 10, 0, 278)
 speedLabel.BackgroundTransparency = 1
 speedLabel.Text = "Speed: " .. baseSpeed
 speedLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
@@ -196,7 +227,7 @@ speedLabel.Parent = panel
 
 local speedBar = Instance.new("Frame")
 speedBar.Size = UDim2.new(1, -20, 0, 18)
-speedBar.Position = UDim2.new(0, 10, 0, 248)
+speedBar.Position = UDim2.new(0, 10, 0, 298)
 speedBar.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
 speedBar.BorderSizePixel = 0
 speedBar.ZIndex = 3
@@ -229,33 +260,21 @@ sliderHitbox.ZIndex = 15
 sliderHitbox.Active = true
 sliderHitbox.Parent = speedBar
 
-local targetLabel = Instance.new("TextLabel")
-targetLabel.Size = UDim2.new(1, -20, 0, 18)
-targetLabel.Position = UDim2.new(0, 10, 0, 274)
-targetLabel.BackgroundTransparency = 1
-targetLabel.Text = "Domain Target: -"
-targetLabel.TextColor3 = Color3.fromRGB(170, 170, 180)
-targetLabel.Font = Enum.Font.Gotham
-targetLabel.TextSize = 11
-targetLabel.TextXAlignment = Enum.TextXAlignment.Left
-targetLabel.ZIndex = 3
-targetLabel.Parent = panel
-
-local hint = Instance.new("TextLabel")
-hint.Size = UDim2.new(1, -20, 0, 66)
-hint.Position = UDim2.new(0, 10, 0, 296)
-hint.BackgroundTransparency = 1
-hint.Text = "E — fly | Shift — boost | T — TP behind\nESP / 0.2 Loop / Hitbox — кнопками\nHitbox — панель (себя нет в списке)"
-hint.TextColor3 = Color3.fromRGB(150, 150, 160)
-hint.Font = Enum.Font.Gotham
-hint.TextSize = 10
-hint.TextWrapped = true
-hint.ZIndex = 3
-hint.Parent = panel
+attachLabel = Instance.new("TextLabel")
+attachLabel.Size = UDim2.new(1, -20, 0, 18)
+attachLabel.Position = UDim2.new(0, 10, 0, 322)
+attachLabel.BackgroundTransparency = 1
+attachLabel.Text = "TP Attach: -"
+attachLabel.TextColor3 = Color3.fromRGB(255, 190, 120)
+attachLabel.Font = Enum.Font.Gotham
+attachLabel.TextSize = 11
+attachLabel.TextXAlignment = Enum.TextXAlignment.Left
+attachLabel.ZIndex = 3
+attachLabel.Parent = panel
 
 aimLabel = Instance.new("TextLabel")
 aimLabel.Size = UDim2.new(1, -20, 0, 18)
-aimLabel.Position = UDim2.new(0, 10, 0, 366)
+aimLabel.Position = UDim2.new(0, 10, 0, 342)
 aimLabel.BackgroundTransparency = 1
 aimLabel.Text = "Aim: -"
 aimLabel.TextColor3 = Color3.fromRGB(120, 220, 160)
@@ -264,6 +283,18 @@ aimLabel.TextSize = 11
 aimLabel.TextXAlignment = Enum.TextXAlignment.Left
 aimLabel.ZIndex = 3
 aimLabel.Parent = panel
+
+local hint = Instance.new("TextLabel")
+hint.Size = UDim2.new(1, -20, 0, 48)
+hint.Position = UDim2.new(0, 10, 0, 364)
+hint.BackgroundTransparency = 1
+hint.Text = "E — fly | Shift — boost | T — TP Behind\nAUTO BF: ON → жми 3 | NO-STUN — кнопка\nESP / Hitbox — кнопками"
+hint.TextColor3 = Color3.fromRGB(150, 150, 160)
+hint.Font = Enum.Font.Gotham
+hint.TextSize = 10
+hint.TextWrapped = true
+hint.ZIndex = 3
+hint.Parent = panel
 
 --=====================================================================
 -- HITBOX PANEL
@@ -432,7 +463,7 @@ local function updateListCanvas()
 end
 
 --=====================================================================
--- HITBOX EXPANDER (SAFE CUBE + БЕЗ СЕБЯ)
+-- HITBOX EXPANDER
 --=====================================================================
 
 local function removeHitbox(targetPlayer)
@@ -711,7 +742,7 @@ local function stopAllAnimations()
 end
 
 --=====================================================================
--- NO-STUN В ПОЛЁТЕ
+-- NO-STUN (общая функция)
 --=====================================================================
 
 local function applyFlightNoStun(character, enabled)
@@ -766,22 +797,29 @@ local function updateGui()
     espBtn.Text = espEnabled and "ESP: ON" or "ESP: OFF"
     espBtn.BackgroundColor3 = espEnabled and Color3.fromRGB(0,150,220) or Color3.fromRGB(60,60,70)
 
-    domainBtn.Text = domainLoopActive
-        and (domainRunning and "0.2 LOOP: CASTING..." or "0.2 LOOP: ON")
-        or "0.2 DOMAIN LOOP: OFF"
-    domainBtn.BackgroundColor3 = domainLoopActive and Color3.fromRGB(180,140,40) or Color3.fromRGB(60,60,70)
-
     hitboxBtn.BackgroundColor3 = hitboxPanel.Visible
         and Color3.fromRGB(180,60,180)
         or Color3.fromRGB(60,60,70)
-end
 
-local function stopDomainLoop()
-    domainLoopActive = false
-    if loopThread then pcall(task.cancel, loopThread) loopThread = nil end
-    domainRunning = false
-    targetLabel.Text = "Domain Target: -"
-    updateGui()
+    tpBehindBtn.BackgroundColor3 = tpAttachActive
+        and Color3.fromRGB(200,120,40)
+        or Color3.fromRGB(60,60,70)
+
+    if autoBfBtn then
+        autoBfBtn.BackgroundColor3 = autoBlackFlashActive
+            and Color3.fromRGB(200,100,30)
+            or Color3.fromRGB(60,60,70)
+        autoBfBtn.Text = autoBlackFlashActive
+            and "AUTO BLACK FLASH: ON"
+            or "AUTO BLACK FLASH: OFF"
+    end
+
+    if noStunBtn then
+        noStunBtn.BackgroundColor3 = noStunAlwaysActive
+            and Color3.fromRGB(0, 150, 220)
+            or Color3.fromRGB(60, 60, 70)
+        noStunBtn.Text = noStunAlwaysActive and "NO-STUN: ON" or "NO-STUN: OFF"
+    end
 end
 
 local function enableFly()
@@ -790,8 +828,6 @@ local function enableFly()
     local hrp = character:FindFirstChild("HumanoidRootPart")
     local humanoid = character:FindFirstChildOfClass("Humanoid")
     if not hrp or not humanoid then return end
-
-    if domainLoopActive then stopDomainLoop() end
 
     local camera = workspace.CurrentCamera
     if camera then baseFov = camera.FieldOfView end
@@ -814,7 +850,7 @@ end
 local function disableFly()
     local character = player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if character and humanoid and NOSTUN_IN_FLIGHT then
+    if character and humanoid and NOSTUN_IN_FLIGHT and not noStunAlwaysActive then
         applyFlightNoStun(character, false)
         pcall(function()
             if humanoid:GetState() == Enum.HumanoidStateType.Physics
@@ -841,7 +877,7 @@ local function setFlying(state)
 end
 
 --=====================================================================
--- TP BEHIND (с разворотом камеры в спину цели)
+-- ЦЕЛЬ ПОД КУРСОРОМ
 --=====================================================================
 
 local function getPlayerUnderCursor()
@@ -894,31 +930,39 @@ local function getPlayerUnderCursor()
     return nil
 end
 
-local function forceCameraAlong(dir, duration)
-    if cameraForceConn then
-        pcall(function() cameraForceConn:Disconnect() end)
-        cameraForceConn = nil
+--=====================================================================
+-- TP BEHIND + ATTACH 0.5s
+--=====================================================================
+
+local function stopTpAttach()
+    tpAttachActive = false
+    tpAttachTarget = nil
+
+    if tpAttachGyro then
+        pcall(function() tpAttachGyro:Destroy() end)
+        tpAttachGyro = nil
     end
 
-    local endTime = os.clock() + duration
-    cameraForceConn = RunService.RenderStepped:Connect(function()
-        if os.clock() >= endTime then
-            if cameraForceConn then
-                pcall(function() cameraForceConn:Disconnect() end)
-                cameraForceConn = nil
-            end
-            return
-        end
+    local mChar = player.Character
+    local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum.AutoRotate = tpAttachSavedAutoRotate
+    end
 
-        local cam = workspace.CurrentCamera
-        local character = player.Character
-        local myHRP = character and character:FindFirstChild("HumanoidRootPart")
-        if not cam or not myHRP then return end
+    if attachLabel then attachLabel.Text = "TP Attach: -" end
+    updateGui()
+end
 
-        local camPos = myHRP.Position - dir * 10 + Vector3.new(0, 2.5, 0)
-        local camTarget = myHRP.Position + dir * 15 + Vector3.new(0, 1.5, 0)
-        cam.CFrame = CFrame.lookAt(camPos, camTarget)
-    end)
+local function getBehindCFrame(targetHRP)
+    local look = targetHRP.CFrame.LookVector
+    local flatLook = Vector3.new(look.X, 0, look.Z)
+    if flatLook.Magnitude < 0.05 then
+        flatLook = Vector3.new(0, 0, -1)
+    else
+        flatLook = flatLook.Unit
+    end
+    local behindPos = targetHRP.Position - flatLook * TP_BEHIND_DISTANCE
+    return CFrame.lookAt(behindPos, behindPos + flatLook)
 end
 
 local function teleportBehindAimedPlayer()
@@ -933,52 +977,48 @@ local function teleportBehindAimedPlayer()
 
     local myChar = player.Character
     local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
     local targetChar = target.Character
     local targetHRP = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
-    if not myHRP or not targetHRP then return end
+    if not myHRP or not targetHRP or not myHum then return end
 
     lastTpTime = now
 
-    -- Горизонтальное направление взгляда цели
-    local targetLook = targetHRP.CFrame.LookVector
-    local flatLook = Vector3.new(targetLook.X, 0, targetLook.Z)
-    if flatLook.Magnitude < 0.05 then
-        flatLook = Vector3.new(0, 0, -1)
-    else
-        flatLook = flatLook.Unit
-    end
+    tpAttachActive = true
+    tpAttachTarget = target
+    tpAttachEndTime = now + TP_ATTACH_DURATION
 
-    -- Позиция позади цели
-    local behindPos = targetHRP.Position - flatLook * TP_BEHIND_DISTANCE
+    tpAttachSavedAutoRotate = myHum.AutoRotate
+    myHum.AutoRotate = false
 
-    -- Ставим персонажа так, чтобы он смотрел в ту же сторону (в спину цели)
-    myHRP.CFrame = CFrame.lookAt(behindPos, behindPos + flatLook)
+    local cf = getBehindCFrame(targetHRP)
+    myHRP.CFrame = cf
     myHRP.AssemblyLinearVelocity = Vector3.zero
     myHRP.AssemblyAngularVelocity = Vector3.zero
 
-    local hum = myChar:FindFirstChildOfClass("Humanoid")
-    if hum then
-        hum.AutoRotate = true
-    end
-
     if bodyVelocity then bodyVelocity.Velocity = Vector3.zero end
-    if bodyGyro then
-        bodyGyro.CFrame = CFrame.lookAt(behindPos, behindPos + flatLook)
-    end
+    if bodyGyro then bodyGyro.CFrame = cf end
     currentVelocity = Vector3.zero
-
-    -- Сброс анти-руббербанда, чтобы наш телепорт не считался рывком
     lastFlyPos = myHRP.Position
     lastFlyTime = os.clock()
     rubberbandTimer = 0
 
-    -- Принудительно разворачиваем камеру в спину цели
-    forceCameraAlong(flatLook, TP_CAM_FORCE_TIME)
+    if tpAttachGyro then pcall(function() tpAttachGyro:Destroy() end) end
+    tpAttachGyro = Instance.new("BodyGyro")
+    tpAttachGyro.Name = "ButuzHub_TpAttachGyro"
+    tpAttachGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+    tpAttachGyro.P = 100000
+    tpAttachGyro.D = 1000
+    tpAttachGyro.CFrame = cf
+    tpAttachGyro.Parent = myHRP
 
+    if attachLabel then
+        attachLabel.Text = string.format("TP Attach: %s (%.1fs)", target.Name, TP_ATTACH_DURATION)
+    end
     if aimLabel then aimLabel.Text = "Aim: " .. target.Name end
+    updateGui()
 end
 
--- Индикатор цели под курсором
 task.spawn(function()
     while true do
         task.wait(0.1)
@@ -994,8 +1034,156 @@ task.spawn(function()
 end)
 
 --=====================================================================
--- ESP (Highlight outline + ник)
+-- AUTO BLACK FLASH
 --=====================================================================
+
+local function pressKeyOnce(keyCode, holdTime)
+    holdTime = holdTime or 0.03
+
+    if keypress and keyrelease then
+        local ok = pcall(function()
+            keypress(keyCode)
+            task.wait(holdTime)
+            keyrelease(keyCode)
+        end)
+        if ok then
+            return "keypress"
+        end
+    end
+
+    if keyclick then
+        local ok = pcall(function()
+            keyclick(keyCode)
+        end)
+        if ok then
+            return "keyclick"
+        end
+    end
+
+    local VirtualInputManager = game:GetService("VirtualInputManager")
+    if VirtualInputManager then
+        local ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+            task.wait(holdTime)
+            VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+        end)
+        if ok then
+            return "VirtualInputManager"
+        end
+    end
+
+    local VirtualUser = game:GetService("VirtualUser")
+    local ok = pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton1(Vector2.new())
+    end)
+    if ok then
+        return "VirtualUser(click)"
+    end
+
+    return "failed"
+end
+
+local function triggerAutoBlackFlash()
+    if not autoBlackFlashActive then return end
+    if autoBfRunning then return end
+
+    autoBfRunning = true
+
+    task.spawn(function()
+        task.wait(AUTO_BF_DELAY)
+
+        if autoBlackFlashActive then
+            autoBfIgnoreUntil = os.clock() + AUTO_BF_IGNORE_WINDOW
+
+            local method = pressKeyOnce(AUTO_BF_KEY, 0.03)
+
+            if autoBfLabel then
+                autoBfLabel.Text = "AUTO BF: " .. method
+            end
+
+            print("[ButuzHub] Auto BF second press via: " .. method)
+        end
+
+        task.wait(0.15)
+
+        if autoBfLabel then
+            autoBfLabel.Text = autoBlackFlashActive and "AUTO BF: ON" or "AUTO BF: idle"
+        end
+        autoBfRunning = false
+    end)
+end
+
+local function setAutoBlackFlash(state)
+    autoBlackFlashActive = state
+
+    if not state then
+        autoBfRunning = false
+        autoBfIgnoreUntil = 0
+    end
+
+    if autoBfBtn then
+        autoBfBtn.Text = state and "AUTO BLACK FLASH: ON" or "AUTO BLACK FLASH: OFF"
+        autoBfBtn.BackgroundColor3 = state
+            and Color3.fromRGB(200, 100, 30)
+            or Color3.fromRGB(60, 60, 70)
+    end
+    if autoBfLabel then
+        autoBfLabel.Text = state and "AUTO BF: ON" or "AUTO BF: idle"
+    end
+    print("[ButuzHub] Auto Black Flash: " .. (state and "ON" or "OFF"))
+end
+
+--=====================================================================
+-- NO-STUN ALWAYS (кнопка)
+--=====================================================================
+
+local function setNoStunAlways(state)
+    noStunAlwaysActive = state
+
+    local character = player.Character
+    local hum = character and character:FindFirstChildOfClass("Humanoid")
+
+    if state then
+        if hum then
+            applyFlightNoStun(character, true)
+            pcall(function()
+                hum:SetAttribute("CannotBeHit", true)
+                if hum:GetState() == Enum.HumanoidStateType.Physics
+                   or hum:GetState() == Enum.HumanoidStateType.Stunned then
+                    hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                end
+            end)
+        end
+    else
+        -- если не в полёте — возвращаем состояния в норму;
+        -- если в полёте — полётный no-stun продолжит работать
+        if hum and not flying then
+            applyFlightNoStun(character, false)
+            pcall(function()
+                if hum:GetState() == Enum.HumanoidStateType.Physics
+                   or hum:GetState() == Enum.HumanoidStateType.Stunned then
+                    hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+                end
+            end)
+        end
+    end
+
+    updateGui()
+    print("[ButuzHub] No-Stun Always: " .. (state and "ON" or "OFF"))
+end
+
+--=====================================================================
+-- ESP
+--=====================================================================
+
+local function isBodyPartToOutline(part)
+    if not part or not part:IsA("BasePart") then return false end
+    if part.Name == "HumanoidRootPart" then return false end
+    if part.Name == "JJS_HitboxBox" then return false end
+    if part.Transparency >= 0.99 then return false end
+    return true
+end
 
 local function ensureContainers()
     if not espGuiFolder or not espGuiFolder.Parent then
@@ -1006,34 +1194,45 @@ local function ensureContainers()
         end)
         if not ok then espGuiFolder.Parent = playerGui end
     end
+
     if not espAdornFolder or not espAdornFolder.Parent then
         espAdornFolder = Instance.new("Folder")
         espAdornFolder.Name = "ButuzHub_ESP_AdornFolder"
-        espAdornFolder.Parent = workspace.CurrentCamera or workspace
+        espAdornFolder.Parent = workspace
     end
 end
 
 local function freeForeignHighlights()
-    if not FREE_HIGHLIGHT_LIMIT then return end
+    if not FREE_HIGHLIGHT_LIMIT or not ESP_USE_HIGHLIGHT then return end
+
     local function scan(root)
         if not root then return end
         local ok, desc = pcall(function() return root:GetDescendants() end)
         if not ok or not desc then return end
         for _, obj in ipairs(desc) do
-            if obj:IsA("Highlight") and obj.Name ~= "ButuzHub_ESP_Highlight"
-               and obj.Parent and obj.Parent ~= espAdornFolder then
-                foreignHighlights[obj] = obj.Parent
-                obj.Parent = nil
+            if obj:IsA("Highlight")
+               and obj.Name ~= "ButuzHub_ESP_Highlight"
+               and obj.Parent ~= espAdornFolder then
+                if obj.Enabled then
+                    obj.Enabled = false
+                    foreignHighlights[obj] = true
+                end
             end
         end
     end
+
     scan(workspace)
     if CoreGui then scan(CoreGui) end
+    if playerGui then scan(playerGui) end
 end
 
 local function restoreForeignHighlights()
-    for obj, parent in pairs(foreignHighlights) do
-        pcall(function() if obj and parent then obj.Parent = parent end end)
+    for obj, _ in pairs(foreignHighlights) do
+        pcall(function()
+            if obj and obj.Parent then
+                obj.Enabled = true
+            end
+        end)
     end
     foreignHighlights = {}
 end
@@ -1041,8 +1240,16 @@ end
 local function removeESP(targetPlayer)
     local e = espEntries[targetPlayer]
     if not e then return end
+
     if e.highlight then pcall(function() e.highlight:Destroy() end) end
     if e.bb then pcall(function() e.bb:Destroy() end) end
+
+    if e.adorns then
+        for _, adorn in pairs(e.adorns) do
+            if adorn then pcall(function() adorn:Destroy() end) end
+        end
+    end
+
     espEntries[targetPlayer] = nil
 end
 
@@ -1054,26 +1261,60 @@ local function createESP(targetPlayer)
     if not hrp then return end
 
     ensureContainers()
+
     local existing = espEntries[targetPlayer]
-    if existing and existing.char == character and existing.highlight and existing.highlight.Parent then return end
+    if existing and existing.char == character and existing.bb and existing.bb.Parent then
+        return
+    end
+
     removeESP(targetPlayer)
 
-    local entry = { char = character, hrp = hrp, highlight = nil, bb = nil }
+    local entry = {
+        char = character,
+        hrp = hrp,
+        highlight = nil,
+        bb = nil,
+        adorns = {},
+    }
 
-    local ok, h = pcall(function()
-        local hh = Instance.new("Highlight")
-        hh.Name = "ButuzHub_ESP_Highlight"
-        hh.Adornee = character
-        hh.FillTransparency = 1
-        hh.FillColor = ESP_OUTLINE_COLOR
-        hh.OutlineColor = ESP_OUTLINE_COLOR
-        hh.OutlineSize = ESP_OUTLINE_SIZE
-        hh.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        hh.Enabled = true
-        hh.Parent = espAdornFolder
-        return hh
-    end)
-    if ok then entry.highlight = h end
+    if ESP_USE_HIGHLIGHT then
+        local ok, h = pcall(function()
+            local hh = Instance.new("Highlight")
+            hh.Name = "ButuzHub_ESP_Highlight"
+            hh.FillTransparency = 1
+            hh.FillColor = ESP_OUTLINE_COLOR
+            hh.OutlineColor = ESP_OUTLINE_COLOR
+            hh.OutlineSize = ESP_OUTLINE_SIZE
+            hh.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hh.Enabled = true
+            hh.Adornee = character
+            hh.Parent = espAdornFolder
+            return hh
+        end)
+        if ok and h then entry.highlight = h end
+    end
+
+    if ESP_USE_BOX_PARTS then
+        for _, part in ipairs(character:GetDescendants()) do
+            if isBodyPartToOutline(part) then
+                local okA, adorn = pcall(function()
+                    local a = Instance.new("BoxHandleAdornment")
+                    a.Name = "ButuzHub_ESP_Part"
+                    a.Adornee = part
+                    a.AlwaysOnTop = true
+                    a.Color3 = ESP_OUTLINE_COLOR
+                    a.Transparency = ESP_PART_TRANSP
+                    a.Size = part.Size + Vector3.new(ESP_PART_PAD, ESP_PART_PAD, ESP_PART_PAD)
+                    a.ZIndex = 5
+                    a.Parent = espAdornFolder
+                    return a
+                end)
+                if okA and adorn then
+                    entry.adorns[part] = adorn
+                end
+            end
+        end
+    end
 
     local bb = Instance.new("BillboardGui")
     bb.Name = "ButuzHub_ESP_Name"
@@ -1098,6 +1339,72 @@ local function createESP(targetPlayer)
     espEntries[targetPlayer] = entry
 end
 
+local function syncESP(targetPlayer)
+    local entry = espEntries[targetPlayer]
+    if not entry then return end
+    local character = targetPlayer.Character
+    if not character or character ~= entry.char then
+        removeESP(targetPlayer)
+        return
+    end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        removeESP(targetPlayer)
+        return
+    end
+
+    if ESP_USE_BOX_PARTS then
+        local currentParts = {}
+
+        for _, part in ipairs(character:GetDescendants()) do
+            if isBodyPartToOutline(part) then
+                currentParts[part] = true
+                local adorn = entry.adorns[part]
+                if not adorn or not adorn.Parent then
+                    local okA, a = pcall(function()
+                        local aa = Instance.new("BoxHandleAdornment")
+                        aa.Name = "ButuzHub_ESP_Part"
+                        aa.Adornee = part
+                        aa.AlwaysOnTop = true
+                        aa.Color3 = ESP_OUTLINE_COLOR
+                        aa.Transparency = ESP_PART_TRANSP
+                        aa.Size = part.Size + Vector3.new(ESP_PART_PAD, ESP_PART_PAD, ESP_PART_PAD)
+                        aa.ZIndex = 5
+                        aa.Parent = espAdornFolder
+                        return aa
+                    end)
+                    if okA and a then
+                        entry.adorns[part] = a
+                    end
+                else
+                    if adorn.AlwaysOnTop ~= true then adorn.AlwaysOnTop = true end
+                    if adorn.Color3 ~= ESP_OUTLINE_COLOR then adorn.Color3 = ESP_OUTLINE_COLOR end
+                    if adorn.Transparency ~= ESP_PART_TRANSP then adorn.Transparency = ESP_PART_TRANSP end
+                    local desiredSize = part.Size + Vector3.new(ESP_PART_PAD, ESP_PART_PAD, ESP_PART_PAD)
+                    if adorn.Size ~= desiredSize then adorn.Size = desiredSize end
+                    if adorn.Adornee ~= part then adorn.Adornee = part end
+                end
+            end
+        end
+
+        for part, adorn in pairs(entry.adorns) do
+            if not currentParts[part] or not part.Parent then
+                if adorn then pcall(function() adorn:Destroy() end) end
+                entry.adorns[part] = nil
+            end
+        end
+    end
+
+    if entry.highlight and entry.highlight.Parent then
+        if entry.highlight.Adornee ~= character then entry.highlight.Adornee = character end
+        if entry.highlight.Enabled ~= true then entry.highlight.Enabled = true end
+    end
+
+    if entry.bb and entry.bb.Parent then
+        if entry.bb.Adornee ~= hrp then entry.bb.Adornee = hrp end
+    end
+end
+
 local function setESP(state)
     if espEnabled == state then return end
     espEnabled = state
@@ -1107,140 +1414,13 @@ local function setESP(state)
         for _, p in ipairs(Players:GetPlayers()) do
             if p ~= player then createESP(p) end
         end
+        print("[ButuzHub] ESP ON")
     else
         for p, _ in pairs(espEntries) do removeESP(p) end
         restoreForeignHighlights()
+        print("[ButuzHub] ESP OFF")
     end
     updateGui()
-end
-
---=====================================================================
--- 0.2 DOMAIN LOOP
---=====================================================================
-
-local function getAllTargets()
-    local t = {}
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= player and p.Character then
-            local hrp = p.Character:FindFirstChild("HumanoidRootPart")
-            local hum = p.Character:FindFirstChildOfClass("Humanoid")
-            if hrp and hum and hum.Health > 0 then
-                table.insert(t, { player = p, hrp = hrp, hum = hum, char = p.Character })
-            end
-        end
-    end
-    return t
-end
-
-local function sendKey(keyCode, holdTime)
-    holdTime = holdTime or 0.03
-    if keypress and keyrelease then
-        pcall(function()
-            keypress(keyCode)
-            task.wait(holdTime)
-            keyrelease(keyCode)
-        end)
-    end
-end
-
-local function registerHit(target)
-    local myChar = player.Character
-    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if not myHRP or not target.hrp or not target.hrp.Parent then return end
-
-    myHRP.CFrame = CFrame.new(target.hrp.Position + Vector3.new(0, DOMAIN_Y_OFFSET, 0))
-    myHRP.AssemblyLinearVelocity = Vector3.zero
-    myHRP.AssemblyAngularVelocity = Vector3.zero
-
-    if DOMAIN_TOUCH and firetouchinterest then
-        for _, part in ipairs(target.char:GetDescendants()) do
-            if part:IsA("BasePart") then
-                pcall(function()
-                    firetouchinterest(myHRP, part, 0)
-                    firetouchinterest(myHRP, part, 1)
-                end)
-            end
-        end
-        for _, part in ipairs(myChar:GetDescendants()) do
-            if part:IsA("BasePart") then
-                pcall(function()
-                    firetouchinterest(part, target.hrp, 0)
-                    firetouchinterest(part, target.hrp, 1)
-                end)
-            end
-        end
-    end
-end
-
-local function oneDomainCycle()
-    if DOMAIN_AUTO_KEYS then
-        sendKey(Enum.KeyCode.G, 0.03)
-        task.wait(AWAKEN_DELAY)
-        if not domainLoopActive then return end
-        sendKey(Enum.KeyCode.R, 0.03)
-    end
-    task.wait(DOMAIN_CAST_WAIT)
-    if not domainLoopActive then return end
-
-    domainRunning = true
-    updateGui()
-
-    local total = DOMAIN_DURATION + DOMAIN_END_BUFFER
-    local startT = os.clock()
-    local targets = getAllTargets()
-    local idx = 1
-
-    while domainLoopActive and (os.clock() - startT < total) do
-        if #targets == 0 then
-            targets = getAllTargets()
-            idx = 1
-        end
-        if #targets > 0 then
-            local t = targets[idx]
-            if t and t.hrp and t.hrp.Parent and t.hum and t.hum.Health > 0 then
-                registerHit(t)
-                RunService.Heartbeat:Wait()
-                if domainLoopActive and (os.clock() - startT < total) then
-                    registerHit(t)
-                end
-                local rem = math.max(0, total - (os.clock() - startT))
-                targetLabel.Text = string.format("Domain: %s (%.2fs)", t.player.Name, rem)
-            end
-            idx = idx + 1
-            if idx > #targets then
-                idx = 1
-                targets = getAllTargets()
-            end
-        end
-        RunService.Heartbeat:Wait()
-    end
-
-    domainRunning = false
-    targetLabel.Text = "Domain Target: -"
-    updateGui()
-end
-
-local function startDomainLoop()
-    if domainLoopActive then return end
-    domainLoopActive = true
-    if flying then setFlying(false) end
-    updateGui()
-    loopThread = task.spawn(function()
-        while domainLoopActive do
-            local ok, err = pcall(oneDomainCycle)
-            if not ok then warn("[ButuzHub] Domain error: " .. tostring(err)) end
-            if not domainLoopActive then break end
-            task.wait(LOOP_DELAY)
-        end
-        domainLoopActive = false
-        domainRunning = false
-        targetLabel.Text = "Domain Target: -"
-        updateGui()
-    end)
-end
-
-local function toggleDomainLoop()
-    if domainLoopActive then stopDomainLoop() else startDomainLoop() end
 end
 
 --=====================================================================
@@ -1249,7 +1429,6 @@ end
 
 toggleBtn.MouseButton1Click:Connect(function() setFlying(not flying) end)
 espBtn.MouseButton1Click:Connect(function() setESP(not espEnabled) end)
-domainBtn.MouseButton1Click:Connect(function() toggleDomainLoop() end)
 
 hitboxBtn.MouseButton1Click:Connect(function()
     hitboxPanel.Visible = not hitboxPanel.Visible
@@ -1258,6 +1437,14 @@ end)
 
 tpBehindBtn.MouseButton1Click:Connect(function()
     teleportBehindAimedPlayer()
+end)
+
+autoBfBtn.MouseButton1Click:Connect(function()
+    setAutoBlackFlash(not autoBlackFlashActive)
+end)
+
+noStunBtn.MouseButton1Click:Connect(function()
+    setNoStunAlways(not noStunAlwaysActive)
 end)
 
 allOnBtn.MouseButton1Click:Connect(function()
@@ -1282,6 +1469,10 @@ UserInputService.InputBegan:Connect(function(input, gp)
         boosting = true
     elseif input.KeyCode == TP_BEHIND_KEY then
         teleportBehindAimedPlayer()
+    elseif input.KeyCode == AUTO_BF_TRIGGER_KEY then
+        if autoBlackFlashActive and os.clock() >= autoBfIgnoreUntil then
+            triggerAutoBlackFlash()
+        end
     end
 end)
 
@@ -1289,12 +1480,31 @@ UserInputService.InputEnded:Connect(function(input)
     if input.KeyCode == BOOST_KEY then boosting = false end
 end)
 
+pcall(function()
+    ContextActionService:BindActionAtPriority(
+        "ButuzHub_AutoBF_Trigger",
+        function(actionName, inputState, inputObject)
+            if inputState == Enum.UserInputState.Begin
+               and inputObject.KeyCode == AUTO_BF_TRIGGER_KEY
+               and autoBlackFlashActive
+               and os.clock() >= autoBfIgnoreUntil then
+                triggerAutoBlackFlash()
+            end
+            return Enum.ContextActionResult.Pass
+        end,
+        false,
+        3000,
+        AUTO_BF_TRIGGER_KEY
+    )
+end)
+
 --=====================================================================
 -- NO-STUN (Stepped)
 --=====================================================================
 
 RunService.Stepped:Connect(function(_, dt)
-    if not NOSTUN_IN_FLIGHT or not flying or domainRunning then return end
+    if not (noStunAlwaysActive or (NOSTUN_IN_FLIGHT and flying)) then return end
+
     local character = player.Character
     if not character then return end
     local hum = character:FindFirstChildOfClass("Humanoid")
@@ -1305,15 +1515,22 @@ RunService.Stepped:Connect(function(_, dt)
         hum:SetStateEnabled(Enum.HumanoidStateType.Physics, false)
         hum:SetStateEnabled(Enum.HumanoidStateType.Stunned, false)
         hum:SetAttribute("CannotBeHit", true)
+
         if hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
         if hum.JumpPower < 50 then hum.JumpPower = 50 end
         hum.AutoRotate = true
+
         local st = hum:GetState()
         if st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.Stunned then
             hum:ChangeState(Enum.HumanoidStateType.GettingUp)
         end
+
         if hrp.Anchored then hrp.Anchored = false end
-        if not hum.PlatformStand then hum.PlatformStand = true end
+
+        if flying and not hum.PlatformStand then
+            hum.PlatformStand = true
+        end
+
         for _, obj in ipairs(character:GetDescendants()) do
             if obj:IsA("BasePart") and obj.Anchored then obj.Anchored = false end
         end
@@ -1321,11 +1538,42 @@ RunService.Stepped:Connect(function(_, dt)
 end)
 
 --=====================================================================
--- FLIGHT LOOP
+-- ОСНОВНОЙ ЦИКЛ: TP ATTACH + ПОЛЁТ
 --=====================================================================
 
 RunService.RenderStepped:Connect(function(dt)
-    if not flying or domainRunning then return end
+    if tpAttachActive then
+        if os.clock() >= tpAttachEndTime then
+            stopTpAttach()
+        else
+            local tChar = tpAttachTarget and tpAttachTarget.Character
+            local tHRP = tChar and tChar:FindFirstChild("HumanoidRootPart")
+            local mChar = player.Character
+            local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
+            local mHum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+
+            if tHRP and mHRP then
+                local cf = getBehindCFrame(tHRP)
+
+                if mHum then mHum.AutoRotate = false end
+
+                mHRP.CFrame = cf
+                mHRP.AssemblyLinearVelocity = Vector3.zero
+                mHRP.AssemblyAngularVelocity = Vector3.zero
+
+                if bodyVelocity then bodyVelocity.Velocity = Vector3.zero end
+                if bodyGyro then bodyGyro.CFrame = cf end
+                if tpAttachGyro and tpAttachGyro.Parent then
+                    tpAttachGyro.CFrame = cf
+                end
+            else
+                stopTpAttach()
+            end
+        end
+        return
+    end
+
+    if not flying then return end
     local character = player.Character
     if not character then return end
     local hrp = character:FindFirstChild("HumanoidRootPart")
@@ -1394,7 +1642,7 @@ RunService.RenderStepped:Connect(function(dt)
 end)
 
 --=====================================================================
--- PLAYER EVENTS (себя исключаем из Hitbox)
+-- PLAYER EVENTS
 --=====================================================================
 
 local function hookPlayer(p)
@@ -1416,11 +1664,12 @@ Players.PlayerRemoving:Connect(function(p)
     removeHitbox(p)
     removePlayerRow(p)
     removeESP(p)
+    if tpAttachTarget == p then stopTpAttach() end
 end)
 
 task.spawn(function()
     while true do
-        task.wait(0.3)
+        task.wait(0.25)
         pcall(function()
             if espEnabled then
                 freeForeignHighlights()
@@ -1430,6 +1679,8 @@ task.spawn(function()
                         if char and char:FindFirstChild("HumanoidRootPart") then
                             if not espEntries[p] or espEntries[p].char ~= char then
                                 createESP(p)
+                            else
+                                syncESP(p)
                             end
                         else
                             removeESP(p)
@@ -1465,9 +1716,17 @@ player.CharacterAdded:Connect(function()
         rubberbandTimer = 0
         updateGui()
     end
-    if domainLoopActive then stopDomainLoop() end
+    stopTpAttach()
     animCache = {}
+
+    if noStunAlwaysActive then
+        task.wait(0.1)
+        local char = player.Character
+        if char then
+            applyFlightNoStun(char, true)
+        end
+    end
 end)
 
 updateGui()
-print("[ButuzHub] Готово: TP Behind смотрит в спину цели (HRP + камера).")
+print("[ButuzHub] Готово: No-Stun Always (кнопка) добавлен.")
