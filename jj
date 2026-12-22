@@ -1,15 +1,13 @@
 --=====================================================================
--- ButuzHub — Fixed ZIndex + High Contrast Tabbed GUI
--- Flight + ESP + FOV + NoStun + Hitbox + TP Behind
--- + Persistent Attach + Auto BF + Macro (position + skills)
--- + Adjustable UI Opacity + Optional Cat Background
+-- ButuzHub — Fixed Fly (doesn't break dashes) + Safe Anti-Stun
+-- + Lock-On Range Slider + Bindable Lock-On + Config Save/Load + Cat BG
 --=====================================================================
 
 local Players          = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService       = game:GetService("RunService")
-local ContextActionService = game:GetService("ContextActionService")
 local TweenService     = game:GetService("TweenService")
+local HttpService      = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
 
@@ -30,10 +28,10 @@ local TOGGLE_KEY       = Enum.KeyCode.E
 local BOOST_KEY        = Enum.KeyCode.LeftShift
 local TP_BEHIND_KEY    = Enum.KeyCode.T
 local GUI_TOGGLE_KEY   = Enum.KeyCode.F1
+local DEFAULT_LOCK_KEY = Enum.KeyCode.LeftAlt
 
 local FOV_BOOST        = 95
 local FOV_LERP_SPEED   = 8
-local NOSTUN_IN_FLIGHT = true
 
 local TP_BEHIND_DISTANCE = 3.5
 local TP_BEHIND_COOLDOWN = 0.5
@@ -46,40 +44,43 @@ local ATTACH_MIN_SPEED      = 10
 local ATTACH_MAX_SPEED      = 300
 local ATTACH_ARRIVE_DIST    = 1.5
 
+local LOCK_ON_DIST_MIN      = 10
+local LOCK_ON_DIST_MAX      = 2000
+local LOCK_ON_MAX_DIST      = 400
+local LOCK_ON_CAM_SMOOTH    = 14
+
 local AUTO_BF_KEY           = Enum.KeyCode.Three
 local AUTO_BF_DELAY         = 0.37
 local AUTO_BF_IGNORE_WINDOW = 0.15
 
-local VELOCITY_MOVER_KILL_THRESHOLD = 5
-local ACTION_KEY_GRACE      = 0.4
-local ACTION_VELOCITY_MIN   = 20
+local ACTION_KEY_GRACE      = 1.5
+local ACTION_VELOCITY_GRACE = 25
 
 local MACRO_RECORD_INTERVAL = 1 / 20
+local CONFIG_FILE           = "butuzhub_config.json"
 
 -- Тема
 local COL_BG       = Color3.fromRGB(18, 18, 24)
 local COL_PANEL    = Color3.fromRGB(26, 26, 34)
-local COL_CARD     = Color3.fromRGB(40, 40, 54)
-local COL_CARD_BRD = Color3.fromRGB(65, 65, 85)
+local COL_CARD     = Color3.fromRGB(28, 28, 40)
+local COL_CARD_BRD = Color3.fromRGB(70, 70, 95)
 local COL_ACCENT   = Color3.fromRGB(0, 195, 255)
 local COL_ACCENT_D = Color3.fromRGB(0, 140, 200)
 local COL_TEXT     = Color3.fromRGB(250, 250, 255)
-local COL_TEXT_DIM = Color3.fromRGB(170, 170, 190)
+local COL_TEXT_DIM = Color3.fromRGB(175, 175, 195)
 local COL_SUCCESS  = Color3.fromRGB(50, 190, 100)
 local COL_DANGER   = Color3.fromRGB(225, 75, 75)
 local COL_WARNING  = Color3.fromRGB(255, 175, 65)
+local CARD_BASE_TRANSP = 0.25
 
 -- ESP
 local ESP_OUTLINE_COLOR   = Color3.fromRGB(0, 200, 255)
 local ESP_OUTLINE_SIZE    = 3
 local ESP_NAME_COLOR      = Color3.fromRGB(180, 230, 255)
-local ESP_PART_TRANSP     = 0.55
-local ESP_PART_PAD        = 0.06
 local ESP_USE_HIGHLIGHT   = true
 local ESP_USE_BOX_PARTS   = true
-local FREE_HIGHLIGHT_LIMIT = true
-local ESP_TRACER_THICKNESS   = 1
-local ESP_TRACER_TRANSP      = 1
+local ESP_PART_TRANSP     = 0.55
+local ESP_PART_PAD        = 0.06
 
 local FOV_CHANGER_VALUE = 70
 local FOV_CHANGER_MIN   = 50
@@ -117,6 +118,7 @@ local baseFov          = nil
 local rubberbandTimer  = 0
 local lastFlyPos       = nil
 local lastFlyTime      = 0
+local lastFlyEndTime   = 0
 
 local reactiveNoStunAttached = setmetatable({}, { __mode = "k" })
 local lastActionKeyTime = 0
@@ -127,7 +129,6 @@ local hitboxEnabledFor   = {}
 local hitboxEntries      = {}
 
 local lastTpTime = 0
-
 local tpAttachActive = false
 local tpAttachTarget = nil
 local tpAttachEndTime = 0
@@ -148,19 +149,21 @@ local noStunAlwaysActive = false
 
 local espHealthEnabled     = true
 local espDistanceEnabled   = true
-local espCharacterEnabled  = true
-local espTracersEnabled    = false
-local espChamsByHp         = false
-local fullbrightEnabled    = false
-local noFogEnabled         = false
 local fovChangerEnabled    = false
 local fovChangerValue      = FOV_CHANGER_VALUE
 
-local tracerLines = {}
-local savedLighting = nil
-local playerListRows = {}
+local lockOnEnabled    = false
+local lockOnTarget     = nil
+local lockOnKey        = DEFAULT_LOCK_KEY
+local lockOnLookVec    = nil
+local listeningForKey  = false
 
--- MACRO
+local playerListRows = {}
+local configStatusLabel = nil
+local lockOnKeyBtn      = nil
+local lockOnStatusLabel = nil
+local lockOnDistSlider  = nil
+
 local macroRecording      = false
 local macroPlaying        = false
 local macroFrames         = {}
@@ -174,24 +177,42 @@ local macroPlayLoop       = false
 local macroDuration       = 0
 local macroLastRecordTime = 0
 
+-- Forward declarations
+local stopPersistentAttach
+local refreshESPEntries
+local stopMacroPlayback
+local syncESP
+local refreshPlayerList
+local stopLockOn
+local toggleLockOn
+local updateLockOnUI
+local updateLockOnKeyUI
+local saveConfig
+local loadConfig
+local setESP
+local setAutoBlackFlash
+local setAntiStunAlways
+local tryEscapeStun
+local getLockOnTarget
+
 --=====================================================================
 -- HELPERS
 --=====================================================================
 
-local function isLikelyInAction()
-    local char = player.Character
-    if not char then return false end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if hrp then
-        local vel = hrp.AssemblyLinearVelocity
-        if vel and vel.Magnitude > ACTION_VELOCITY_MIN then return true end
-    end
-    if (os.clock() - lastActionKeyTime) < ACTION_KEY_GRACE then return true end
-    return false
+local function inActionGrace()
+    return (os.clock() - lastActionKeyTime) < ACTION_KEY_GRACE
 end
 
-local function hasDrawing()
-    return type(Drawing) == "table" and type(Drawing.new) == "function"
+local function isAllowPlatformStandContext()
+    return flying or persistentAttachActive or macroPlaying or tpAttachActive
+end
+
+local function isCharacterMovingFast(character)
+    if not character then return false end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local vel = hrp.AssemblyLinearVelocity
+    return vel ~= nil and vel.Magnitude > ACTION_VELOCITY_GRACE
 end
 
 print("[ButuzHub] Скрипт запущен")
@@ -210,21 +231,18 @@ screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = playerGui
 
---=====================================================================
--- WINDOW
---=====================================================================
-
 local WINDOW_W = 520
-local WINDOW_H = 480
+local WINDOW_H = 560
 
 local window = Instance.new("Frame")
 window.Name = "MainWindow"
 window.Size = UDim2.new(0, WINDOW_W, 0, WINDOW_H)
 window.Position = UDim2.new(0, 40, 0.5, -WINDOW_H / 2)
 window.BackgroundColor3 = COL_BG
-window.BackgroundTransparency = 0
+window.BackgroundTransparency = 1
 window.BorderSizePixel = 0
 window.ZIndex = 2
+window.ClipsDescendants = true
 window.Parent = screenGui
 Instance.new("UICorner", window).CornerRadius = UDim.new(0, 12)
 
@@ -245,167 +263,12 @@ shadow.Parent = window
 local border = Instance.new("UIStroke")
 border.Color = COL_ACCENT
 border.Thickness = 1.5
-border.Transparency = 0.45
+border.Transparency = 0.35
 border.Parent = window
 
 --=====================================================================
--- TITLE BAR (ZIndex = 5)
+-- CAT BACKGROUND
 --=====================================================================
-
-local titleBar = Instance.new("Frame")
-titleBar.Name = "TitleBar"
-titleBar.Size = UDim2.new(1, 0, 0, 40)
-titleBar.BackgroundColor3 = COL_PANEL
-titleBar.BackgroundTransparency = 0.15
-titleBar.BorderSizePixel = 0
-titleBar.ZIndex = 5
-titleBar.Parent = window
-Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
-
-local titleBarBottom = Instance.new("Frame")
-titleBarBottom.Size = UDim2.new(1, 0, 0, 12)
-titleBarBottom.Position = UDim2.new(0, 0, 1, -12)
-titleBarBottom.BackgroundColor3 = COL_PANEL
-titleBarBottom.BackgroundTransparency = 0.15
-titleBarBottom.BorderSizePixel = 0
-titleBarBottom.ZIndex = 5
-titleBarBottom.Parent = titleBar
-
-local titleLogo = Instance.new("TextLabel")
-titleLogo.Size = UDim2.new(0, 30, 1, 0)
-titleLogo.Position = UDim2.new(0, 12, 0, 0)
-titleLogo.BackgroundTransparency = 1
-titleLogo.Text = "⚡"
-titleLogo.TextColor3 = COL_ACCENT
-titleLogo.Font = Enum.Font.GothamBold
-titleLogo.TextSize = 18
-titleLogo.ZIndex = 6
-titleLogo.Parent = titleBar
-
-local titleText = Instance.new("TextLabel")
-titleText.Size = UDim2.new(1, -120, 1, 0)
-titleText.Position = UDim2.new(0, 48, 0, 0)
-titleText.BackgroundTransparency = 1
-titleText.Text = "BUTUZHUB"
-titleText.TextColor3 = COL_ACCENT
-titleText.Font = Enum.Font.GothamBold
-titleText.TextSize = 14
-titleText.TextXAlignment = Enum.TextXAlignment.Left
-titleText.ZIndex = 6
-titleText.Parent = titleBar
-
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.new(0, 28, 0, 28)
-closeBtn.Position = UDim2.new(1, -36, 0.5, -14)
-closeBtn.BackgroundColor3 = COL_CARD
-closeBtn.BackgroundTransparency = 0
-closeBtn.BorderSizePixel = 0
-closeBtn.Text = "×"
-closeBtn.TextColor3 = COL_TEXT_DIM
-closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextSize = 18
-closeBtn.AutoButtonColor = false
-closeBtn.ZIndex = 6
-closeBtn.Parent = titleBar
-Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
-
---=====================================================================
--- TAB BAR / CONTAINER (ZIndex = 5)
---=====================================================================
-
-local tabBar = Instance.new("Frame")
-tabBar.Name = "TabBar"
-tabBar.Size = UDim2.new(1, 0, 0, 40)
-tabBar.Position = UDim2.new(0, 0, 0, 40)
-tabBar.BackgroundColor3 = COL_PANEL
-tabBar.BackgroundTransparency = 0.15
-tabBar.BorderSizePixel = 0
-tabBar.ZIndex = 5
-tabBar.Parent = window
-
-local tabContainer = Instance.new("Frame")
-tabContainer.Name = "TabContainer"
-tabContainer.Size = UDim2.new(1, 0, 1, -80)
-tabContainer.Position = UDim2.new(0, 0, 0, 80)
-tabContainer.BackgroundColor3 = COL_BG
-tabContainer.BackgroundTransparency = 0.25
-tabContainer.BorderSizePixel = 0
-tabContainer.ZIndex = 5
-tabContainer.Parent = window
-Instance.new("UICorner", tabContainer).CornerRadius = UDim.new(0, 12)
-
---=====================================================================
--- UI TRANSPARENCY SYSTEM
---=====================================================================
-
-local uiTransparency = 0
-local transparencyTargets = {}
-
-local function addTransp(obj)
-    if not obj then return end
-    table.insert(transparencyTargets, { obj = obj, base = obj.BackgroundTransparency })
-    obj.BackgroundTransparency = math.min(1, obj.BackgroundTransparency + uiTransparency)
-end
-
-local function applyUITransparency(v)
-    uiTransparency = v
-    for i = #transparencyTargets, 1, -1 do
-        local t = transparencyTargets[i]
-        if not t.obj or not t.obj.Parent then
-            table.remove(transparencyTargets, i)
-        else
-            t.obj.BackgroundTransparency = math.min(1, t.base + v)
-        end
-    end
-end
-
--- Close button
-closeBtn.MouseEnter:Connect(function()
-    closeBtn.BackgroundColor3 = COL_DANGER
-    closeBtn.TextColor3 = COL_TEXT
-end)
-closeBtn.MouseLeave:Connect(function()
-    closeBtn.BackgroundColor3 = COL_CARD
-    closeBtn.TextColor3 = COL_TEXT_DIM
-end)
-closeBtn.MouseButton1Click:Connect(function()
-    window.Visible = false
-end)
-
--- Dragging
-local dragging, dragStart, startPos
-titleBar.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-       or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        dragStart = input.Position
-        startPos = window.Position
-    end
-end)
-UserInputService.InputChanged:Connect(function(input)
-    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-       or input.UserInputType == Enum.UserInputType.Touch) then
-        local delta = input.Position - dragStart
-        window.Position = UDim2.new(
-            startPos.X.Scale, startPos.X.Offset + delta.X,
-            startPos.Y.Scale, startPos.Y.Offset + delta.Y
-        )
-    end
-end)
-UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1
-       or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = false
-    end
-end)
-
---=====================================================================
--- CAT BACKGROUND (строго позади UI!)
---=====================================================================
-
-local catBgEnabled = true
-local catBgImage = nil
-local catBgOverlay = nil
 
 local function applyCatBackground(frame, cornerRadius)
     local GUI_BG_URL = "https://cdn.discordapp.com/attachments/1526704487757250721/1584547668279955597/515230A3-1BCD-4B10-8A07-998E0BC9921A.png?ex=6b2a6c83&is=6b291b03&hm=b1a999349b305f34da0c935a91b77138efcfd16900f0cd7faef93798d9976211&"
@@ -440,6 +303,17 @@ local function applyCatBackground(frame, cornerRadius)
     end
 
     frame.ClipsDescendants = true
+    window.BackgroundTransparency = 1
+
+    local backing = Instance.new("Frame")
+    backing.Name = "CatBacking"
+    backing.Size = UDim2.new(1, 0, 1, 0)
+    backing.BackgroundColor3 = Color3.fromRGB(210, 215, 230)
+    backing.BackgroundTransparency = 0.25
+    backing.BorderSizePixel = 0
+    backing.ZIndex = 1
+    backing.Parent = frame
+    Instance.new("UICorner", backing).CornerRadius = UDim.new(0, cornerRadius)
 
     local bg = Instance.new("ImageLabel")
     bg.Name = "CatBackground"
@@ -448,52 +322,178 @@ local function applyCatBackground(frame, cornerRadius)
     bg.BorderSizePixel = 0
     bg.Image = GUI_BG_IMAGE
     bg.ScaleType = Enum.ScaleType.Crop
-    bg.ImageTransparency = 0.55
-    bg.ZIndex = 1
+    bg.ImageTransparency = 0
+    bg.ZIndex = 2
     bg.Parent = frame
     Instance.new("UICorner", bg).CornerRadius = UDim.new(0, cornerRadius)
-    catBgImage = bg
 
     local overlay = Instance.new("Frame")
     overlay.Name = "BgOverlay"
     overlay.Size = UDim2.new(1, 0, 1, 0)
     overlay.BackgroundColor3 = Color3.fromRGB(10, 10, 16)
-    overlay.BackgroundTransparency = 0.35
+    overlay.BackgroundTransparency = 0.88
     overlay.BorderSizePixel = 0
-    overlay.ZIndex = 2
+    overlay.ZIndex = 3
     overlay.Parent = frame
     Instance.new("UICorner", overlay).CornerRadius = UDim.new(0, cornerRadius)
-    catBgOverlay = overlay
-
-    -- window сам прозрачный, рисуем фон за счёт bg + overlay
-    window.BackgroundTransparency = 1
-    tabContainer.BackgroundTransparency = 0.35
-    titleBar.BackgroundTransparency = 0.25
-    tabBar.BackgroundTransparency = 0.25
 end
 
 applyCatBackground(window, 12)
 
-local function setCatBackgroundEnabled(state)
-    catBgEnabled = state
-    if not catBgImage or not catBgOverlay then return end
-    catBgImage.Visible = state
-    catBgOverlay.Visible = state
-    if state then
-        window.BackgroundTransparency = 1
-        tabContainer.BackgroundTransparency = 0.35
-        titleBar.BackgroundTransparency = 0.25
-        tabBar.BackgroundTransparency = 0.25
-    else
-        window.BackgroundTransparency = 0
-        tabContainer.BackgroundTransparency = 0
-        titleBar.BackgroundTransparency = 0
-        tabBar.BackgroundTransparency = 0
+--=====================================================================
+-- TITLE BAR
+--=====================================================================
+
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 40)
+titleBar.BackgroundColor3 = COL_PANEL
+titleBar.BackgroundTransparency = 0.55
+titleBar.BorderSizePixel = 0
+titleBar.ZIndex = 5
+titleBar.Parent = window
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
+
+local titleBarBottom = Instance.new("Frame")
+titleBarBottom.Size = UDim2.new(1, 0, 0, 12)
+titleBarBottom.Position = UDim2.new(0, 0, 1, -12)
+titleBarBottom.BackgroundColor3 = COL_PANEL
+titleBarBottom.BackgroundTransparency = 0.55
+titleBarBottom.BorderSizePixel = 0
+titleBarBottom.ZIndex = 5
+titleBarBottom.Parent = titleBar
+
+local titleLogo = Instance.new("TextLabel")
+titleLogo.Size = UDim2.new(0, 30, 1, 0)
+titleLogo.Position = UDim2.new(0, 12, 0, 0)
+titleLogo.BackgroundTransparency = 1
+titleLogo.Text = "⚡"
+titleLogo.TextColor3 = COL_ACCENT
+titleLogo.TextStrokeTransparency = 0.4
+titleLogo.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+titleLogo.Font = Enum.Font.GothamBold
+titleLogo.TextSize = 18
+titleLogo.ZIndex = 6
+titleLogo.Parent = titleBar
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1, -120, 1, 0)
+titleText.Position = UDim2.new(0, 48, 0, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "BUTUZHUB"
+titleText.TextColor3 = COL_ACCENT
+titleText.TextStrokeTransparency = 0.4
+titleText.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = 14
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.ZIndex = 6
+titleText.Parent = titleBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 28, 0, 28)
+closeBtn.Position = UDim2.new(1, -36, 0.5, -14)
+closeBtn.BackgroundColor3 = COL_CARD
+closeBtn.BackgroundTransparency = CARD_BASE_TRANSP
+closeBtn.BorderSizePixel = 0
+closeBtn.Text = "×"
+closeBtn.TextColor3 = COL_TEXT_DIM
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 18
+closeBtn.AutoButtonColor = false
+closeBtn.ZIndex = 6
+closeBtn.Parent = titleBar
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+--=====================================================================
+-- TAB BAR / CONTAINER
+--=====================================================================
+
+local tabBar = Instance.new("Frame")
+tabBar.Name = "TabBar"
+tabBar.Size = UDim2.new(1, 0, 0, 40)
+tabBar.Position = UDim2.new(0, 0, 0, 40)
+tabBar.BackgroundColor3 = COL_PANEL
+tabBar.BackgroundTransparency = 0.55
+tabBar.BorderSizePixel = 0
+tabBar.ZIndex = 5
+tabBar.Parent = window
+
+local tabContainer = Instance.new("Frame")
+tabContainer.Name = "TabContainer"
+tabContainer.Size = UDim2.new(1, 0, 1, -80)
+tabContainer.Position = UDim2.new(0, 0, 0, 80)
+tabContainer.BackgroundTransparency = 1
+tabContainer.BorderSizePixel = 0
+tabContainer.ZIndex = 5
+tabContainer.Parent = window
+Instance.new("UICorner", tabContainer).CornerRadius = UDim.new(0, 12)
+
+--=====================================================================
+-- UI TRANSPARENCY
+--=====================================================================
+
+local uiTransparency = 0
+local transparencyTargets = {}
+
+local function addTransp(obj)
+    if not obj then return end
+    table.insert(transparencyTargets, { obj = obj, base = obj.BackgroundTransparency })
+    obj.BackgroundTransparency = math.min(1, obj.BackgroundTransparency + uiTransparency)
+end
+
+local function applyUITransparency(v)
+    uiTransparency = v
+    for i = #transparencyTargets, 1, -1 do
+        local t = transparencyTargets[i]
+        if not t.obj or not t.obj.Parent then
+            table.remove(transparencyTargets, i)
+        else
+            t.obj.BackgroundTransparency = math.min(1, t.base + v)
+        end
     end
 end
 
+closeBtn.MouseEnter:Connect(function()
+    closeBtn.BackgroundColor3 = COL_DANGER
+    closeBtn.TextColor3 = COL_TEXT
+end)
+closeBtn.MouseLeave:Connect(function()
+    closeBtn.BackgroundColor3 = COL_CARD
+    closeBtn.TextColor3 = COL_TEXT_DIM
+end)
+closeBtn.MouseButton1Click:Connect(function()
+    window.Visible = false
+end)
+
+local dragging, dragStart, startPos
+titleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = window.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+       or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        window.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
 --=====================================================================
--- TAB SYSTEM
+-- TABS
 --=====================================================================
 
 local tabs = {}
@@ -507,10 +507,12 @@ local function createTab(id, label)
     btn.Size = UDim2.new(0, 92, 0, 30)
     btn.Position = UDim2.new(0, 12 + idx * 100, 0, 5)
     btn.BackgroundColor3 = COL_CARD
-    btn.BackgroundTransparency = 0
+    btn.BackgroundTransparency = CARD_BASE_TRANSP
     btn.BorderSizePixel = 0
     btn.Text = label
     btn.TextColor3 = COL_TEXT_DIM
+    btn.TextStrokeTransparency = 0.5
+    btn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 11
     btn.AutoButtonColor = false
@@ -565,7 +567,7 @@ tabs.move.btn.TextColor3 = COL_TEXT
 activeTab = "move"
 
 --=====================================================================
--- WIDGET HELPERS (непрозрачные, с обводкой)
+-- WIDGETS
 --=====================================================================
 
 local function addHeader(tab, order, text)
@@ -575,6 +577,8 @@ local function addHeader(tab, order, text)
     header.BackgroundTransparency = 1
     header.Text = text
     header.TextColor3 = COL_ACCENT
+    header.TextStrokeTransparency = 0.4
+    header.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     header.Font = Enum.Font.GothamBold
     header.TextSize = 11
     header.TextXAlignment = Enum.TextXAlignment.Left
@@ -589,7 +593,7 @@ local function makeToggle(parent, order, text, initial)
     container.Size = UDim2.new(1, -10, 0, 34)
     container.LayoutOrder = order
     container.BackgroundColor3 = COL_CARD
-    container.BackgroundTransparency = 0
+    container.BackgroundTransparency = CARD_BASE_TRANSP
     container.BorderSizePixel = 0
     container.ZIndex = 7
     container.Parent = parent
@@ -609,6 +613,8 @@ local function makeToggle(parent, order, text, initial)
     label.BackgroundTransparency = 1
     label.Text = text
     label.TextColor3 = COL_TEXT
+    label.TextStrokeTransparency = 0.5
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     label.Font = Enum.Font.GothamMedium
     label.TextSize = 12
     label.TextXAlignment = Enum.TextXAlignment.Left
@@ -686,7 +692,7 @@ local function makeSlider(parent, order, opts)
     container.Size = UDim2.new(1, -10, 0, 44)
     container.LayoutOrder = order
     container.BackgroundColor3 = COL_CARD
-    container.BackgroundTransparency = 0
+    container.BackgroundTransparency = CARD_BASE_TRANSP
     container.BorderSizePixel = 0
     container.ZIndex = 7
     container.Parent = parent
@@ -706,6 +712,8 @@ local function makeSlider(parent, order, opts)
     label.BackgroundTransparency = 1
     label.Text = formatFn(opts.value)
     label.TextColor3 = COL_TEXT
+    label.TextStrokeTransparency = 0.5
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     label.Font = Enum.Font.GothamMedium
     label.TextSize = 11
     label.TextXAlignment = Enum.TextXAlignment.Left
@@ -802,10 +810,12 @@ local function makeButton(parent, order, text, color, height)
     btn.Size = UDim2.new(1, -10, 0, height or 30)
     btn.LayoutOrder = order
     btn.BackgroundColor3 = color or COL_CARD
-    btn.BackgroundTransparency = 0
+    btn.BackgroundTransparency = CARD_BASE_TRANSP
     btn.BorderSizePixel = 0
     btn.Text = text
     btn.TextColor3 = COL_TEXT
+    btn.TextStrokeTransparency = 0.5
+    btn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 11
     btn.AutoButtonColor = false
@@ -871,8 +881,10 @@ local hint = Instance.new("TextLabel")
 hint.Size = UDim2.new(1, -10, 0, 44)
 hint.LayoutOrder = moveOrder()
 hint.BackgroundTransparency = 1
-hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro | F1 — toggle GUI"
+hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro | F1 — GUI | Lock-On — LeftAlt (в COMBAT)"
 hint.TextColor3 = COL_TEXT_DIM
+hint.TextStrokeTransparency = 0.5
+hint.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 hint.Font = Enum.Font.Gotham
 hint.TextSize = 10
 hint.TextWrapped = true
@@ -889,45 +901,9 @@ local visCounter = 0
 local function visOrder() visCounter = visCounter + 1; return visCounter end
 
 addHeader(visualTab, visOrder(), "ESP")
-local espToggle = makeToggle(visualTab, visOrder(), "Enable ESP", false)
-
-local espFeatureDefs = {
-    { id = "health",    text = "Health Bar",     get = function() return espHealthEnabled end,    set = function(v) espHealthEnabled = v; refreshESPEntries() end },
-    { id = "distance",  text = "Distance",       get = function() return espDistanceEnabled end,  set = function(v) espDistanceEnabled = v; refreshESPEntries() end },
-    { id = "character", text = "Character Info", get = function() return espCharacterEnabled end, set = function(v) espCharacterEnabled = v; refreshESPEntries() end },
-    { id = "tracers",   text = "Tracers",        get = function() return espTracersEnabled end,   set = function(v)
-        espTracersEnabled = v
-        if v and hasDrawing() and espEnabled then
-            for _, p in ipairs(Players:GetPlayers()) do
-                if p ~= player and not tracerLines[p] then
-                    tracerLines[p] = createTracerLine()
-                end
-            end
-        end
-        if not hasDrawing() then
-            warn("[ButuzHub] Drawing API недоступен")
-        end
-    end },
-    { id = "chams",     text = "Chams by HP",    get = function() return espChamsByHp end,         set = function(v)
-        espChamsByHp = v
-        if not v then
-            for _, e in pairs(espEntries) do
-                if e.highlight and e.highlight.Parent then
-                    e.highlight.OutlineColor = ESP_OUTLINE_COLOR
-                end
-            end
-        end
-    end },
-}
-
-local espToggles = {}
-for i, def in ipairs(espFeatureDefs) do
-    espToggles[def.id] = makeToggle(visualTab, visOrder(), def.text, def.get())
-end
-
-addHeader(visualTab, visOrder(), "VISION")
-local fullbrightToggle = makeToggle(visualTab, visOrder(), "Fullbright", false)
-local noFogToggle      = makeToggle(visualTab, visOrder(), "No Fog", false)
+local espToggle = makeToggle(visualTab, visOrder(), "Enable ESP (Blue Boxes)", false)
+local healthToggle = makeToggle(visualTab, visOrder(), "Health Bar", true)
+local distanceToggle = makeToggle(visualTab, visOrder(), "Distance", true)
 
 addHeader(visualTab, visOrder(), "CAMERA")
 local fovToggle = makeToggle(visualTab, visOrder(), "FOV Changer", false)
@@ -942,12 +918,33 @@ local uiTranspSlider = makeSlider(visualTab, visOrder(), {
     value = 0, min = 0, max = 1,
     barColor = Color3.fromRGB(140, 100, 255),
     snapStep = 0.01,
-    format = function(v) return string.format("UI Opacity: %.2f", v) end,
+    format = function(v) return string.format("UI Transparency: %.2f", v) end,
 })
 uiTranspSlider.onChange = function(v) applyUITransparency(v) end
 
-local catBgToggle = makeToggle(visualTab, visOrder(), "Cat Background", true)
-catBgToggle.onChange = function(v) setCatBackgroundEnabled(v) end
+addHeader(visualTab, visOrder(), "CONFIG")
+local saveConfigBtn = makeButton(visualTab, visOrder(), "💾 Save Config", COL_SUCCESS, 30)
+local loadConfigBtn = makeButton(visualTab, visOrder(), "📂 Load Config", COL_ACCENT_D, 30)
+configStatusLabel = Instance.new("TextLabel")
+configStatusLabel.Size = UDim2.new(1, -10, 0, 22)
+configStatusLabel.LayoutOrder = visOrder()
+configStatusLabel.BackgroundColor3 = COL_CARD
+configStatusLabel.BackgroundTransparency = CARD_BASE_TRANSP
+configStatusLabel.BorderSizePixel = 0
+configStatusLabel.Text = "Config: ready"
+configStatusLabel.TextColor3 = COL_TEXT_DIM
+configStatusLabel.TextStrokeTransparency = 0.5
+configStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+configStatusLabel.Font = Enum.Font.Gotham
+configStatusLabel.TextSize = 11
+configStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+configStatusLabel.ZIndex = 7
+configStatusLabel.Parent = visualTab
+Instance.new("UICorner", configStatusLabel).CornerRadius = UDim.new(0, 6)
+addTransp(configStatusLabel)
+local configStatusPad = Instance.new("UIPadding")
+configStatusPad.PaddingLeft = UDim.new(0, 12)
+configStatusPad.Parent = configStatusLabel
 
 --=====================================================================
 -- TAB: COMBAT
@@ -957,7 +954,61 @@ local cbCounter = 0
 local function cbOrder() cbCounter = cbCounter + 1; return cbCounter end
 
 addHeader(combatTab, cbOrder(), "ANTI-STUN")
-local noStunToggle = makeToggle(combatTab, cbOrder(), "No-Stun Always", false)
+local noStunToggle = makeToggle(combatTab, cbOrder(), "Anti-Stun (Safe)", false)
+
+addHeader(combatTab, cbOrder(), "LOCK-ON")
+local lockOnToggle = makeToggle(combatTab, cbOrder(), "Lock-On", false)
+
+lockOnKeyBtn = makeButton(combatTab, cbOrder(), "Lock-On Key: LeftAlt", COL_CARD, 28)
+lockOnKeyBtn.MouseButton1Click:Connect(function()
+    listeningForKey = true
+    lockOnKeyBtn.Text = "Press any key... (Esc — cancel)"
+    lockOnKeyBtn.BackgroundColor3 = COL_WARNING
+end)
+
+lockOnDistSlider = makeSlider(combatTab, cbOrder(), {
+    value = LOCK_ON_MAX_DIST, min = LOCK_ON_DIST_MIN, max = LOCK_ON_DIST_MAX,
+    barColor = COL_WARNING,
+    format = function(v) return "Lock-On Range: " .. v end,
+})
+lockOnDistSlider.onChange = function(v)
+    LOCK_ON_MAX_DIST = math.clamp(math.floor(v), LOCK_ON_DIST_MIN, LOCK_ON_DIST_MAX)
+    if lockOnEnabled and lockOnTarget then
+        local hrp = getValidTargetHRP and nil
+        -- Если цель вышла за новый диапазон — сбросим, чтобы выбрать заново
+        local char = lockOnTarget.Character
+        local tHRP = char and char:FindFirstChild("HumanoidRootPart")
+        local cam = workspace.CurrentCamera
+        if tHRP and cam then
+            local dist = (tHRP.Position - cam.CFrame.Position).Magnitude
+            if dist > LOCK_ON_MAX_DIST * 1.2 then
+                lockOnTarget = nil
+            end
+        end
+    end
+    updateLockOnUI()
+end
+
+lockOnStatusLabel = Instance.new("TextLabel")
+lockOnStatusLabel.Size = UDim2.new(1, -10, 0, 22)
+lockOnStatusLabel.LayoutOrder = cbOrder()
+lockOnStatusLabel.BackgroundColor3 = COL_CARD
+lockOnStatusLabel.BackgroundTransparency = CARD_BASE_TRANSP
+lockOnStatusLabel.BorderSizePixel = 0
+lockOnStatusLabel.Text = "Lock-On: off"
+lockOnStatusLabel.TextColor3 = COL_TEXT
+lockOnStatusLabel.TextStrokeTransparency = 0.5
+lockOnStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+lockOnStatusLabel.Font = Enum.Font.Gotham
+lockOnStatusLabel.TextSize = 11
+lockOnStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+lockOnStatusLabel.ZIndex = 7
+lockOnStatusLabel.Parent = combatTab
+Instance.new("UICorner", lockOnStatusLabel).CornerRadius = UDim.new(0, 6)
+addTransp(lockOnStatusLabel)
+local lockOnStatusPad = Instance.new("UIPadding")
+lockOnStatusPad.PaddingLeft = UDim.new(0, 12)
+lockOnStatusPad.Parent = lockOnStatusLabel
 
 addHeader(combatTab, cbOrder(), "AUTO BLACK FLASH")
 local autoBfToggle = makeToggle(combatTab, cbOrder(), "Auto BF  [3]", false)
@@ -984,10 +1035,12 @@ local allOnBtn = Instance.new("TextButton")
 allOnBtn.Size = UDim2.new(0.48, 0, 1, 0)
 allOnBtn.Position = UDim2.new(0, 0, 0, 0)
 allOnBtn.BackgroundColor3 = COL_SUCCESS
-allOnBtn.BackgroundTransparency = 0
+allOnBtn.BackgroundTransparency = CARD_BASE_TRANSP
 allOnBtn.BorderSizePixel = 0
 allOnBtn.Text = "ALL ON"
 allOnBtn.TextColor3 = COL_TEXT
+allOnBtn.TextStrokeTransparency = 0.5
+allOnBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 allOnBtn.Font = Enum.Font.GothamBold
 allOnBtn.TextSize = 11
 allOnBtn.ZIndex = 7
@@ -999,10 +1052,12 @@ local allOffBtn = Instance.new("TextButton")
 allOffBtn.Size = UDim2.new(0.48, 0, 1, 0)
 allOffBtn.Position = UDim2.new(0.52, 0, 0, 0)
 allOffBtn.BackgroundColor3 = COL_DANGER
-allOffBtn.BackgroundTransparency = 0
+allOffBtn.BackgroundTransparency = CARD_BASE_TRANSP
 allOffBtn.BorderSizePixel = 0
 allOffBtn.Text = "ALL OFF"
 allOffBtn.TextColor3 = COL_TEXT
+allOffBtn.TextStrokeTransparency = 0.5
+allOffBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 allOffBtn.Font = Enum.Font.GothamBold
 allOffBtn.TextSize = 11
 allOffBtn.ZIndex = 7
@@ -1020,6 +1075,8 @@ playersHeader.LayoutOrder = 1
 playersHeader.BackgroundTransparency = 1
 playersHeader.Text = "Players — HITBOX / ATTACH per player"
 playersHeader.TextColor3 = COL_TEXT_DIM
+playersHeader.TextStrokeTransparency = 0.5
+playersHeader.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 playersHeader.Font = Enum.Font.Gotham
 playersHeader.TextSize = 10
 playersHeader.TextXAlignment = Enum.TextXAlignment.Left
@@ -1044,10 +1101,12 @@ local macroRecBtn = Instance.new("TextButton")
 macroRecBtn.Size = UDim2.new(0.48, 0, 1, 0)
 macroRecBtn.Position = UDim2.new(0, 0, 0, 0)
 macroRecBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
-macroRecBtn.BackgroundTransparency = 0
+macroRecBtn.BackgroundTransparency = CARD_BASE_TRANSP
 macroRecBtn.BorderSizePixel = 0
 macroRecBtn.Text = "● REC (F6)"
 macroRecBtn.TextColor3 = COL_TEXT
+macroRecBtn.TextStrokeTransparency = 0.5
+macroRecBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 macroRecBtn.Font = Enum.Font.GothamBold
 macroRecBtn.TextSize = 11
 macroRecBtn.ZIndex = 7
@@ -1059,10 +1118,12 @@ local macroPlayBtn = Instance.new("TextButton")
 macroPlayBtn.Size = UDim2.new(0.48, 0, 1, 0)
 macroPlayBtn.Position = UDim2.new(0.52, 0, 0, 0)
 macroPlayBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 65)
-macroPlayBtn.BackgroundTransparency = 0
+macroPlayBtn.BackgroundTransparency = CARD_BASE_TRANSP
 macroPlayBtn.BorderSizePixel = 0
 macroPlayBtn.Text = "▶ PLAY (F7)"
 macroPlayBtn.TextColor3 = COL_TEXT
+macroPlayBtn.TextStrokeTransparency = 0.5
+macroPlayBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 macroPlayBtn.Font = Enum.Font.GothamBold
 macroPlayBtn.TextSize = 11
 macroPlayBtn.ZIndex = 7
@@ -1078,10 +1139,12 @@ local macroStatusLabel = Instance.new("TextLabel")
 macroStatusLabel.Size = UDim2.new(1, -10, 0, 22)
 macroStatusLabel.LayoutOrder = macOrder()
 macroStatusLabel.BackgroundColor3 = COL_CARD
-macroStatusLabel.BackgroundTransparency = 0
+macroStatusLabel.BackgroundTransparency = CARD_BASE_TRANSP
 macroStatusLabel.BorderSizePixel = 0
 macroStatusLabel.Text = "Macro: empty"
 macroStatusLabel.TextColor3 = COL_TEXT
+macroStatusLabel.TextStrokeTransparency = 0.5
+macroStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 macroStatusLabel.Font = Enum.Font.Gotham
 macroStatusLabel.TextSize = 11
 macroStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -1099,6 +1162,8 @@ macroInfo.LayoutOrder = macOrder()
 macroInfo.BackgroundTransparency = 1
 macroInfo.Text = "• F6 — запись (CFrame + все клавиши)\n• F7 — воспроизведение\n• F8 — остановить\n• LOOP — повтор по кругу\n\nЗаписывается позиция/поворот HRP\nи ВСЕ нажатия клавиш (скиллы 1-4,\nатаки, способности и т.д.)."
 macroInfo.TextColor3 = COL_TEXT_DIM
+macroInfo.TextStrokeTransparency = 0.5
+macroInfo.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 macroInfo.Font = Enum.Font.Gotham
 macroInfo.TextSize = 10
 macroInfo.TextWrapped = true
@@ -1108,7 +1173,7 @@ macroInfo.ZIndex = 7
 macroInfo.Parent = macroTab
 
 --=====================================================================
--- CORE LOGIC: ANIMATIONS
+-- ANIMATIONS
 --=====================================================================
 
 local function getAnimator()
@@ -1160,7 +1225,7 @@ local function stopAllAnimations()
 end
 
 --=====================================================================
--- CORE LOGIC: NO-STUN
+-- ANTI-STUN — реактивный, не мешает дашам/скиллам/паркуру/полёту
 --=====================================================================
 
 local OWN_MOVER_NAMES = {
@@ -1169,126 +1234,103 @@ local OWN_MOVER_NAMES = {
     ["ButuzHub_TpAttachGyro"] = true,
 }
 
-local HOSTILE_MOVER_CLASSES = {
-    BodyPosition  = true,
-    AlignPosition = true,
-    BodyForce     = true,
-    BodyThrust    = true,
-    VectorForce   = true,
-    Torque        = true,
+local STUN_KEYWORDS = {
+    "stun", "ragdoll", "frozen", "freeze", "grabbed", "grab",
+    "web", "bound", "bind", "knockdown", "downed", "hitstun",
+    "immobil", "paralyz", "restrain", "cannotmove", "cantmove",
 }
 
-local function isHostileMover(obj)
-    if not obj then return false end
-    if OWN_MOVER_NAMES[obj.Name] then return false end
-    local cls = obj.ClassName
-    if HOSTILE_MOVER_CLASSES[cls] then return true end
-    if cls == "BodyVelocity" then
-        local v = obj.Velocity
-        return v ~= nil and v.Magnitude < VELOCITY_MOVER_KILL_THRESHOLD
-    end
-    if cls == "LinearVelocity" then
-        local v = obj.VectorVelocity
-        return v ~= nil and v.Magnitude < VELOCITY_MOVER_KILL_THRESHOLD
+local function hasStunKeyword(str)
+    if not str then return false end
+    local l = string.lower(str)
+    for _, kw in ipairs(STUN_KEYWORDS) do
+        if string.find(l, kw, 1, true) then return true end
     end
     return false
 end
 
-local function destroyHostileMovers(hrp)
-    if not hrp then return end
-    for _, obj in ipairs(hrp:GetChildren()) do
-        if isHostileMover(obj) then
-            pcall(function() obj:Destroy() end)
+local function clearStunSignals(character, hum)
+    local found = false
+    if not character then return found end
+
+    local ok, desc = pcall(function() return character:GetDescendants() end)
+    if ok and desc then
+        for _, obj in ipairs(desc) do
+            if obj:IsA("BoolValue") and obj.Value and hasStunKeyword(obj.Name) then
+                pcall(function() obj.Value = false end)
+                found = true
+            end
+        end
+        for _, obj in ipairs(desc) do
+            if obj and obj.Parent and not OWN_MOVER_NAMES[obj.Name] then
+                local cls = obj.ClassName
+                if (cls == "BodyVelocity" or cls == "LinearVelocity"
+                    or cls == "BodyPosition" or cls == "AlignPosition"
+                    or cls == "VectorForce" or cls == "BodyForce") and hasStunKeyword(obj.Name) then
+                    pcall(function() obj:Destroy() end)
+                    found = true
+                end
+            end
         end
     end
+
+    local function clearAttrs(obj)
+        if not obj then return false end
+        local okA, attrs = pcall(function() return obj:GetAttributes() end)
+        if not okA or not attrs then return false end
+        local f = false
+        for k, v in pairs(attrs) do
+            if v and hasStunKeyword(k) then
+                pcall(function() obj:SetAttribute(k, false) end)
+                f = true
+            end
+        end
+        return f
+    end
+    if clearAttrs(character) then found = true end
+    if clearAttrs(hum) then found = true end
+
+    return found
 end
 
-local function applyNoStun(character, allowPlatformStand, destroyMovers)
+tryEscapeStun = function(character)
     if not character then return end
     local hum = character:FindFirstChildOfClass("Humanoid")
-    local hrp = character:FindFirstChild("HumanoidRootPart")
     if not hum then return end
-    if destroyMovers == nil then destroyMovers = true end
 
-    if isLikelyInAction() then
-        if destroyMovers then destroyHostileMovers(hrp) end
-        return
+    local stunSignal = clearStunSignals(character, hum)
+
+    if inActionGrace() then return end
+    if isAllowPlatformStandContext() then return end
+    if isCharacterMovingFast(character) then return end
+    if os.clock() - lastFlyEndTime < 0.5 then return end
+
+    local st = hum:GetState()
+    local isStunned = (st == Enum.HumanoidStateType.Stunned)
+    local isPhysicsOrFall = (st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.FallingDown)
+
+    if not stunSignal and not isStunned then
+        if not isPhysicsOrFall then return end
+        -- Physics/FallingDown без явного stun-сигнала считаем станом только если игрок реально стоит
+        local hrp = character:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp.AssemblyLinearVelocity.Magnitude > 2 then return end
     end
 
     pcall(function()
-        for _, s in ipairs({
-            Enum.HumanoidStateType.Physics,
-            Enum.HumanoidStateType.Stunned,
-            Enum.HumanoidStateType.FallingDown,
-        }) do
-            if hum:GetStateEnabled(s) then hum:SetStateEnabled(s, false) end
-        end
-    end)
-
-    pcall(function()
-        for _, s in ipairs({
-            Enum.HumanoidStateType.Running,
-            Enum.HumanoidStateType.RunningNoPhysics,
-            Enum.HumanoidStateType.Jumping,
-            Enum.HumanoidStateType.Freefall,
-            Enum.HumanoidStateType.Landed,
-            Enum.HumanoidStateType.GettingUp,
-            Enum.HumanoidStateType.Climbing,
-            Enum.HumanoidStateType.Swimming,
-        }) do
-            if not hum:GetStateEnabled(s) then hum:SetStateEnabled(s, true) end
-        end
-    end)
-
-    pcall(function()
-        if not hum:GetAttribute("CannotBeHit") then hum:SetAttribute("CannotBeHit", true) end
-    end)
-
-    pcall(function()
-        if hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
-        if hum.JumpPower < 50 then hum.JumpPower = 50 end
-        if hum.JumpHeight < 7.2 then hum.JumpHeight = 7.2 end
-    end)
-
-    pcall(function()
-        if not allowPlatformStand and hum.PlatformStand then hum.PlatformStand = false end
+        if hum.PlatformStand then hum.PlatformStand = false end
         if hum.Sit then hum.Sit = false end
-    end)
-
-    pcall(function()
-        local st = hum:GetState()
-        if st == Enum.HumanoidStateType.Physics
-           or st == Enum.HumanoidStateType.Stunned
-           or st == Enum.HumanoidStateType.FallingDown
-           or st == Enum.HumanoidStateType.Seated
-           or st == Enum.HumanoidStateType.Climbing
-           or st == Enum.HumanoidStateType.Swimming then
+        if isStunned or isPhysicsOrFall or stunSignal then
             hum:ChangeState(Enum.HumanoidStateType.GettingUp)
         end
     end)
 
-    pcall(function()
-        if hrp and hrp.Anchored then hrp.Anchored = false end
-        for _, part in ipairs(character:GetChildren()) do
-            if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
-        end
-    end)
-
-    if destroyMovers then destroyHostileMovers(hrp) end
-end
-
-local function restoreNoStun(character)
-    if not character then return end
-    local hum = character:FindFirstChildOfClass("Humanoid")
-    if not hum then return end
-    pcall(function()
-        hum:SetStateEnabled(Enum.HumanoidStateType.Physics, true)
-        hum:SetStateEnabled(Enum.HumanoidStateType.Stunned, true)
-        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-        hum:SetAttribute("CannotBeHit", false)
-        if hum.PlatformStand then hum.PlatformStand = false end
-        if hum.Sit then hum.Sit = false end
-    end)
+    if stunSignal or isStunned then
+        pcall(function()
+            if hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
+            if hum.JumpPower < 50 then hum.JumpPower = 50 end
+            if hum.JumpHeight < 7.2 then hum.JumpHeight = 7.2 end
+        end)
+    end
 end
 
 local function attachReactiveNoStun(character)
@@ -1297,79 +1339,122 @@ local function attachReactiveNoStun(character)
     reactiveNoStunAttached[character] = true
 
     local hum = character:FindFirstChildOfClass("Humanoid")
-    local hrp = character:FindFirstChild("HumanoidRootPart")
     if not hum then return end
-
-    hum:GetPropertyChangedSignal("PlatformStand"):Connect(function()
-        if noStunAlwaysActive and not flying and hum.PlatformStand then
-            if isLikelyInAction() then return end
-            hum.PlatformStand = false
-        end
-    end)
-
-    hum:GetPropertyChangedSignal("Sit"):Connect(function()
-        if noStunAlwaysActive and hum.Sit then
-            if isLikelyInAction() then return end
-            hum.Sit = false
-        end
-    end)
-
-    hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-        if noStunAlwaysActive and not flying and hum.WalkSpeed < 16 then
-            if isLikelyInAction() then return end
-            hum.WalkSpeed = 16
-        end
-    end)
 
     hum.StateChanged:Connect(function(_, newState)
         if not noStunAlwaysActive then return end
-        if newState == Enum.HumanoidStateType.Physics
-           or newState == Enum.HumanoidStateType.Stunned
-           or newState == Enum.HumanoidStateType.FallingDown then
-            local inAction = isLikelyInAction()
-            if not flying and not inAction then
-                hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-            end
+        if newState ~= Enum.HumanoidStateType.Physics
+           and newState ~= Enum.HumanoidStateType.Stunned
+           and newState ~= Enum.HumanoidStateType.FallingDown then
+            return
         end
+        task.defer(function()
+            if not noStunAlwaysActive or not hum.Parent then return end
+            tryEscapeStun(character)
+        end)
     end)
 
-    if hrp then
-        hrp.ChildAdded:Connect(function(child)
-            if not noStunAlwaysActive then return end
-            if OWN_MOVER_NAMES[child.Name] then return end
-            local cls = child.ClassName
-            if HOSTILE_MOVER_CLASSES[cls] or cls == "BodyVelocity" or cls == "LinearVelocity" then
+    hum:GetPropertyChangedSignal("PlatformStand"):Connect(function()
+        if not noStunAlwaysActive then return end
+        if not hum.PlatformStand then return end
+        task.defer(function()
+            if not noStunAlwaysActive or not hum.Parent then return end
+            if isAllowPlatformStandContext() or inActionGrace() or isCharacterMovingFast(character) then return end
+            if os.clock() - lastFlyEndTime < 0.5 then return end
+            local st = hum:GetState()
+            local hasSignal = clearStunSignals(character, hum)
+            if hasSignal or st == Enum.HumanoidStateType.Stunned
+               or st == Enum.HumanoidStateType.Physics
+               or st == Enum.HumanoidStateType.FallingDown then
+                pcall(function() hum.PlatformStand = false end)
+            end
+        end)
+    end)
+
+    hum:GetPropertyChangedSignal("Sit"):Connect(function()
+        if not noStunAlwaysActive then return end
+        if not hum.Sit then return end
+        task.defer(function()
+            if not noStunAlwaysActive or not hum.Parent then return end
+            if inActionGrace() then return end
+            pcall(function() hum.Sit = false end)
+        end)
+    end)
+
+    hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        if not noStunAlwaysActive then return end
+        if hum.WalkSpeed >= 16 then return end
+        task.defer(function()
+            if not noStunAlwaysActive or not hum.Parent then return end
+            if inActionGrace() or isCharacterMovingFast(character) then return end
+            local hasSignal = clearStunSignals(character, hum)
+            local st = hum:GetState()
+            if hasSignal or st == Enum.HumanoidStateType.Stunned then
+                if hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
+            end
+        end)
+    end)
+
+    character.DescendantAdded:Connect(function(obj)
+        if not noStunAlwaysActive then return end
+        if obj:IsA("BoolValue") and hasStunKeyword(obj.Name) then
+            task.defer(function()
+                if obj and obj.Parent and obj.Value then obj.Value = false end
+            end)
+        elseif obj:IsA("Instance") and not OWN_MOVER_NAMES[obj.Name] then
+            local cls = obj.ClassName
+            if (cls == "BodyVelocity" or cls == "LinearVelocity"
+                or cls == "BodyPosition" or cls == "AlignPosition"
+                or cls == "VectorForce" or cls == "BodyForce") and hasStunKeyword(obj.Name) then
                 task.defer(function()
-                    if child and child.Parent and isHostileMover(child) then
-                        pcall(function() child:Destroy() end)
+                    if obj and obj.Parent then
+                        pcall(function() obj:Destroy() end)
                     end
                 end)
             end
-        end)
+        end
+    end)
+end
+
+setAntiStunAlways = function(state)
+    noStunAlwaysActive = state
+    local character = player.Character
+    if state and character then
+        attachReactiveNoStun(character)
     end
+    if noStunToggle then noStunToggle.set(state) end
+    updateGui()
 end
 
 --=====================================================================
--- CORE LOGIC: FLIGHT
+-- FLIGHT — без PlatformStand, чтобы даши работали после полёта
 --=====================================================================
 
 local function cleanupMovers()
     if bodyVelocity then bodyVelocity:Destroy() bodyVelocity = nil end
     if bodyGyro then bodyGyro:Destroy() bodyGyro = nil end
+    local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        local oldBV = hrp:FindFirstChild("ButuzHub_FlyVelocity")
+        if oldBV then pcall(function() oldBV:Destroy() end) end
+        local oldBG = hrp:FindFirstChild("ButuzHub_FlyGyro")
+        if oldBG then pcall(function() oldBG:Destroy() end) end
+    end
 end
 
 local function ensureMovers(hrp)
     if not bodyVelocity or not bodyVelocity.Parent then
         bodyVelocity = Instance.new("BodyVelocity")
         bodyVelocity.Name = "ButuzHub_FlyVelocity"
-        bodyVelocity.MaxForce = Vector3.new(5e4, 5e4, 5e4)
+        bodyVelocity.MaxForce = Vector3.new(1e6, 1e6, 1e6)
         bodyVelocity.Velocity = Vector3.zero
         bodyVelocity.Parent = hrp
     end
     if not bodyGyro or not bodyGyro.Parent then
         bodyGyro = Instance.new("BodyGyro")
         bodyGyro.Name = "ButuzHub_FlyGyro"
-        bodyGyro.MaxTorque = Vector3.new(5e4, 5e4, 5e4)
+        bodyGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
         bodyGyro.P = 10000
         bodyGyro.D = 500
         bodyGyro.CFrame = hrp.CFrame
@@ -1388,11 +1473,12 @@ local function updateGui()
     if tpBehindBtn then
         tpBehindBtn.BackgroundColor3 = tpAttachActive and COL_WARNING or COL_ACCENT_D
     end
+    if updateLockOnUI then updateLockOnUI() end
+    if updateLockOnKeyUI then updateLockOnKeyUI() end
 end
 
 local function enableFly()
-    if persistentAttachActive then return end
-    if macroPlaying then return end
+    if persistentAttachActive or macroPlaying then return end
     local character = player.Character
     if not character then return end
     local hrp = character:FindFirstChild("HumanoidRootPart")
@@ -1404,8 +1490,7 @@ local function enableFly()
 
     cleanupMovers()
     hrp.Anchored = false
-    humanoid.PlatformStand = true
-    if NOSTUN_IN_FLIGHT then applyNoStun(character, true, true) end
+    -- НЕ выставляем PlatformStand = true — иначе после полёта ломаются даши/скиллы
     ensureMovers(hrp)
 
     flying = true
@@ -1419,19 +1504,40 @@ end
 
 local function disableFly()
     local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if character and humanoid and NOSTUN_IN_FLIGHT and not noStunAlwaysActive then
-        restoreNoStun(character)
-    end
+
     cleanupMovers()
     stopAllAnimations()
+
+    if hrp then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+
     flying = false
     boosting = false
     currentVelocity = Vector3.zero
     rubberbandTimer = 0
+    lastFlyEndTime = os.clock()
+
     local camera = workspace.CurrentCamera
     if camera and baseFov then camera.FieldOfView = baseFov end
-    if humanoid then pcall(function() humanoid.PlatformStand = false end) end
+
+    if humanoid then
+        pcall(function()
+            humanoid.PlatformStand = false
+            humanoid.AutoRotate = true
+            if humanoid.FloorMaterial ~= Enum.Material.Air then
+                humanoid:ChangeState(Enum.HumanoidStateType.Running)
+            else
+                humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+            end
+        end)
+    end
+
     updateGui()
 end
 
@@ -1441,7 +1547,7 @@ local function setFlying(state)
 end
 
 --=====================================================================
--- CORE LOGIC: TP BEHIND
+-- TP BEHIND
 --=====================================================================
 
 local function stopTpAttach()
@@ -1452,8 +1558,20 @@ local function stopTpAttach()
         tpAttachGyro = nil
     end
     local mChar = player.Character
+    local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
     local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
-    if hum then hum.AutoRotate = tpAttachSavedAutoRotate end
+    if mHRP then
+        pcall(function()
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if hum then
+        if not lockOnEnabled then
+            hum.AutoRotate = tpAttachSavedAutoRotate
+        end
+        pcall(function() hum.PlatformStand = false end)
+    end
     updateGui()
 end
 
@@ -1475,18 +1593,25 @@ local function getFrontCFrame(targetHRP)
     return CFrame.lookAt(frontPos, frontPos + flatLook)
 end
 
-local function getPlayerUnderCursor()
+local function getPlayerUnderCursor(maxDistance)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local camPos = cam.CFrame.Position
+
     local okMouse, mouse = pcall(function() return player:GetMouse() end)
     if okMouse and mouse and mouse.Target then
         local model = mouse.Target:FindFirstAncestorOfClass("Model")
         if model then
             local p = Players:GetPlayerFromCharacter(model)
-            if p and p ~= player then return p end
+            if p and p ~= player then
+                local char = p.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if not maxDistance or not hrp or (hrp.Position - camPos).Magnitude <= maxDistance then
+                    return p
+                end
+            end
         end
     end
-
-    local camera = workspace.CurrentCamera
-    if not camera then return nil end
 
     local okLoc, mousePos = pcall(function() return UserInputService:GetMouseLocation() end)
     if not okLoc or not mousePos then return nil end
@@ -1499,7 +1624,7 @@ local function getPlayerUnderCursor()
     local vpPos = mousePos - guiInset
 
     local okRay, ray = pcall(function()
-        return camera:ViewportPointToRay(vpPos.X, vpPos.Y)
+        return cam:ViewportPointToRay(vpPos.X, vpPos.Y)
     end)
     if okRay and ray then
         local params = RaycastParams.new()
@@ -1517,7 +1642,14 @@ local function getPlayerUnderCursor()
             local model = inst:FindFirstAncestorOfClass("Model")
             while model do
                 local p = Players:GetPlayerFromCharacter(model)
-                if p and p ~= player then return p end
+                if p and p ~= player then
+                    local char = p.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    if not maxDistance or not hrp or (hrp.Position - camPos).Magnitude <= maxDistance then
+                        return p
+                    end
+                    break
+                end
                 model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model") or nil
             end
         end
@@ -1530,15 +1662,18 @@ local function getPlayerUnderCursor()
             local char = p.Character
             if char then
                 local hrp = char:FindFirstChild("HumanoidRootPart")
-                if hrp then
-                    local okW, screenPos, onScreen = pcall(function()
-                        return camera:WorldToViewportPoint(hrp.Position)
-                    end)
-                    if okW and onScreen and screenPos then
-                        local d = (Vector2.new(screenPos.X, screenPos.Y) - vpPos).Magnitude
-                        if d < bestDist then
-                            bestDist = d
-                            bestPlayer = p
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hrp and (not hum or hum.Health > 0) then
+                    if not maxDistance or (hrp.Position - camPos).Magnitude <= maxDistance then
+                        local okW, screenPos, onScreen = pcall(function()
+                            return cam:WorldToViewportPoint(hrp.Position)
+                        end)
+                        if okW and onScreen and screenPos then
+                            local d = (Vector2.new(screenPos.X, screenPos.Y) - vpPos).Magnitude
+                            if d < bestDist then
+                                bestDist = d
+                                bestPlayer = p
+                            end
                         end
                     end
                 end
@@ -1554,7 +1689,7 @@ local function teleportBehindAimedPlayer()
     local now = os.clock()
     if now - lastTpTime < TP_BEHIND_COOLDOWN then return end
 
-    local target = getPlayerUnderCursor()
+    local target = getPlayerUnderCursor(nil)
     if not target then return end
 
     local myChar = player.Character
@@ -1564,13 +1699,12 @@ local function teleportBehindAimedPlayer()
     local targetHRP = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
     if not myHRP or not targetHRP or not myHum then return end
 
-    if persistentAttachActive then stopPersistentAttach(true) end
+    if persistentAttachActive and stopPersistentAttach then stopPersistentAttach(true) end
 
     lastTpTime = now
     tpAttachActive = true
     tpAttachTarget = target
     tpAttachEndTime = now + TP_ATTACH_DURATION
-
     tpAttachSavedAutoRotate = myHum.AutoRotate
     myHum.AutoRotate = false
 
@@ -1599,10 +1733,10 @@ local function teleportBehindAimedPlayer()
 end
 
 --=====================================================================
--- CORE LOGIC: ATTACH
+-- ATTACH
 --=====================================================================
 
-local function stopPersistentAttach(clearRemember)
+stopPersistentAttach = function(clearRemember)
     persistentAttachActive = false
     persistentAttachPhase = nil
     persistentAttachTarget = nil
@@ -1621,10 +1755,23 @@ local function stopPersistentAttach(clearRemember)
     if bodyGyro and not bodyGyro.Parent then bodyGyro = nil end
 
     local mChar = player.Character
+    local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
     local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
-    if hum then pcall(function() hum.AutoRotate = persistentAttachSavedAutoRotate end) end
+    if mHRP then
+        pcall(function()
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if hum then
+        if not lockOnEnabled then
+            pcall(function() hum.AutoRotate = persistentAttachSavedAutoRotate end)
+        end
+        pcall(function() hum.PlatformStand = false end)
+    end
+    lastFlyEndTime = os.clock()
     updateGui()
-    refreshPlayerList()
+    if refreshPlayerList then refreshPlayerList() end
 end
 
 local function startPersistentAttach(targetPlayer)
@@ -1650,119 +1797,189 @@ local function startPersistentAttach(targetPlayer)
     end
 
     updateGui()
-    refreshPlayerList()
+    if refreshPlayerList then refreshPlayerList() end
 end
 
 --=====================================================================
--- CORE LOGIC: ESP
+-- LOCK-ON (только камера, без BodyGyro / AutoRotate=false)
 --=====================================================================
 
-local function createTracerLine()
-    if not hasDrawing() then return nil end
-    local ok, line = pcall(function()
-        local l = Drawing.new("Line")
-        l.Visible = false
-        l.Thickness = ESP_TRACER_THICKNESS
-        l.Color = ESP_OUTLINE_COLOR
-        l.Transparency = ESP_TRACER_TRANSP
-        return l
-    end)
-    if ok then return line end
-    return nil
+local function getValidTargetHRP(p)
+    if not p or p == player then return nil end
+    local char = p.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp then return nil end
+    if hum and hum.Health <= 0 then return nil end
+    return hrp
 end
 
-local function destroyTracer(targetPlayer)
-    local line = tracerLines[targetPlayer]
-    if line then
-        pcall(function() line:Remove() end)
-        tracerLines[targetPlayer] = nil
-    end
-end
-
-local function updateTracerForPlayer(targetPlayer)
-    local line = tracerLines[targetPlayer]
-    if not line then return end
-    if not espEnabled or not espTracersEnabled then
-        pcall(function() line.Visible = false end)
-        return
-    end
-    local char = targetPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+getLockOnTarget = function()
     local cam = workspace.CurrentCamera
-    if not hrp or not cam then
-        pcall(function() line.Visible = false end)
-        return
+    if not cam then return nil end
+    local camPos = cam.CFrame.Position
+
+    if lockOnTarget then
+        local hrp = getValidTargetHRP(lockOnTarget)
+        if hrp then
+            local dist = (hrp.Position - camPos).Magnitude
+            if dist <= LOCK_ON_MAX_DIST * 1.15 then
+                return lockOnTarget
+            end
+        end
     end
-    local screenPos, onScreen = cam:WorldToViewportPoint(hrp.Position)
-    if not onScreen then
-        pcall(function() line.Visible = false end)
-        return
+
+    local cursorTarget = getPlayerUnderCursor(LOCK_ON_MAX_DIST)
+    if cursorTarget and getValidTargetHRP(cursorTarget) then
+        return cursorTarget
     end
-    local vp = cam.ViewportSize
-    pcall(function()
-        line.From = Vector2.new(vp.X / 2, vp.Y)
-        line.To = Vector2.new(screenPos.X, screenPos.Y)
-        line.Thickness = ESP_TRACER_THICKNESS
-        line.Color = ESP_OUTLINE_COLOR
-        line.Transparency = ESP_TRACER_TRANSP
-        line.Visible = true
-    end)
+
+    local best, bestScore = nil, math.huge
+    local camLook = cam.CFrame.LookVector
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local hrp = getValidTargetHRP(p)
+            if hrp then
+                local dist = (hrp.Position - camPos).Magnitude
+                if dist <= LOCK_ON_MAX_DIST then
+                    local dir = (hrp.Position - camPos)
+                    if dir.Magnitude > 0.01 then dir = dir.Unit end
+                    local dot = dir:Dot(camLook)
+                    if dot > 0.05 then
+                        local score = dist * (2 - dot)
+                        local _, onScreen = cam:WorldToViewportPoint(hrp.Position)
+                        if onScreen then score = score * 0.5 end
+                        if score < bestScore then
+                            bestScore = score
+                            best = p
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return best
 end
 
-local function saveLighting()
-    if savedLighting then return end
-    local L = game:GetService("Lighting")
-    savedLighting = {
-        Brightness = L.Brightness,
-        ClockTime = L.ClockTime,
-        FogEnd = L.FogEnd,
-        FogStart = L.FogStart,
-        GlobalShadows = L.GlobalShadows,
-        Ambient = L.Ambient,
-        OutdoorAmbient = L.OutdoorAmbient,
-    }
-end
-
-local function applyFullbright()
-    local L = game:GetService("Lighting")
-    if fullbrightEnabled then
-        saveLighting()
-        L.Brightness = 2
-        L.ClockTime = 14
-        L.GlobalShadows = false
-        L.Ambient = Color3.fromRGB(178, 178, 178)
-        L.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
-    elseif savedLighting then
-        L.Brightness = savedLighting.Brightness
-        L.ClockTime = savedLighting.ClockTime
-        L.GlobalShadows = savedLighting.GlobalShadows
-        L.Ambient = savedLighting.Ambient
-        L.OutdoorAmbient = savedLighting.OutdoorAmbient
-    end
-end
-
-local function applyNoFog()
-    local L = game:GetService("Lighting")
-    if noFogEnabled then
-        saveLighting()
-        L.FogEnd = 100000
-        L.FogStart = 0
-    elseif savedLighting then
-        L.FogEnd = savedLighting.FogEnd
-        L.FogStart = savedLighting.FogStart
+updateLockOnKeyUI = function()
+    if lockOnKeyBtn and not listeningForKey then
+        lockOnKeyBtn.Text = "Lock-On Key: " .. lockOnKey.Name
+        lockOnKeyBtn.BackgroundColor3 = COL_CARD
     end
 end
 
-local function refreshESPEntries()
+updateLockOnUI = function()
+    if lockOnToggle then lockOnToggle.set(lockOnEnabled) end
+    if lockOnStatusLabel then
+        if lockOnEnabled and lockOnTarget then
+            local hrp = getValidTargetHRP(lockOnTarget)
+            local cam = workspace.CurrentCamera
+            local distTxt = ""
+            if hrp and cam then
+                distTxt = string.format(" (%.0fm)", (hrp.Position - cam.CFrame.Position).Magnitude)
+            end
+            lockOnStatusLabel.Text = "Lock-On: " .. lockOnTarget.Name .. distTxt
+            lockOnStatusLabel.TextColor3 = COL_SUCCESS
+        elseif lockOnEnabled then
+            lockOnStatusLabel.Text = "Lock-On: searching... (range " .. LOCK_ON_MAX_DIST .. ")"
+            lockOnStatusLabel.TextColor3 = COL_WARNING
+        else
+            lockOnStatusLabel.Text = "Lock-On: off"
+            lockOnStatusLabel.TextColor3 = COL_TEXT
+        end
+    end
+    updateLockOnKeyUI()
+end
+
+stopLockOn = function()
+    lockOnEnabled = false
+    lockOnTarget = nil
+    lockOnLookVec = nil
+    updateLockOnUI()
+end
+
+local function startLockOn(target)
+    if not target then return end
+    if macroPlaying then return end
+    lockOnTarget = target
+    lockOnEnabled = true
+    local cam = workspace.CurrentCamera
+    if cam then lockOnLookVec = cam.CFrame.LookVector end
+    updateLockOnUI()
+end
+
+toggleLockOn = function()
+    if lockOnEnabled then
+        stopLockOn()
+    else
+        local target = getLockOnTarget()
+        if target then
+            startLockOn(target)
+        else
+            lockOnEnabled = true
+            lockOnTarget = nil
+            local cam = workspace.CurrentCamera
+            if cam then lockOnLookVec = cam.CFrame.LookVector end
+            updateLockOnUI()
+        end
+    end
+end
+
+RunService:BindToRenderStep("ButuzHub_LockOnCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    if not lockOnEnabled then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local target = lockOnTarget
+    local tHRP = getValidTargetHRP(target)
+    if not tHRP then
+        local newTarget = getLockOnTarget()
+        if newTarget then
+            target = newTarget
+            lockOnTarget = newTarget
+            tHRP = getValidTargetHRP(target)
+        else
+            stopLockOn()
+            return
+        end
+    end
+    if not tHRP then return end
+
+    local camPos = cam.CFrame.Position
+    local targetPos = tHRP.Position + Vector3.new(0, 1.2, 0)
+    local rawDir = targetPos - camPos
+    if rawDir.Magnitude < 0.01 then return end
+
+    local flat = Vector3.new(rawDir.X, 0, rawDir.Z)
+    local horiz = flat.Magnitude
+    local yClamped = math.clamp(rawDir.Y, -horiz * 2.5, horiz * 2.5)
+    local dir = Vector3.new(rawDir.X, yClamped, rawDir.Z)
+    if dir.Magnitude > 0.001 then dir = dir.Unit else dir = rawDir.Unit end
+
+    if not lockOnLookVec or lockOnLookVec.Magnitude < 0.001 then
+        lockOnLookVec = cam.CFrame.LookVector
+    end
+    local alpha = 1 - math.exp(-LOCK_ON_CAM_SMOOTH * dt)
+    lockOnLookVec = lockOnLookVec:Lerp(dir, alpha)
+    if lockOnLookVec.Magnitude > 0.001 then lockOnLookVec = lockOnLookVec.Unit end
+
+    cam.CFrame = CFrame.lookAt(camPos, camPos + lockOnLookVec, Vector3.new(0, 1, 0))
+end)
+
+--=====================================================================
+-- ESP (Blue Boxes + Highlight)
+--=====================================================================
+
+refreshESPEntries = function()
     for _, entry in pairs(espEntries) do
         if entry.hpBar and entry.hpBar.Parent then
             entry.hpBar.Visible = espHealthEnabled
         end
         if entry.distLbl and entry.distLbl.Parent then
             entry.distLbl.Visible = espDistanceEnabled
-        end
-        if entry.charLbl and entry.charLbl.Parent then
-            entry.charLbl.Visible = espCharacterEnabled
         end
     end
 end
@@ -1801,7 +2018,6 @@ local function removeESP(targetPlayer)
             if adorn then pcall(function() adorn:Destroy() end) end
         end
     end
-    destroyTracer(targetPlayer)
     espEntries[targetPlayer] = nil
 end
 
@@ -1865,6 +2081,7 @@ local function createESP(targetPlayer)
 
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.Position = UDim2.new(0, 0, 0, 0)
     lbl.BackgroundTransparency = 1
     lbl.Text = targetPlayer.Name
     lbl.TextColor3 = ESP_NAME_COLOR
@@ -1905,34 +2122,15 @@ local function createESP(targetPlayer)
     distLbl.ZIndex = 12
     distLbl.Parent = bb
 
-    local charLbl = Instance.new("TextLabel")
-    charLbl.Size = UDim2.new(1, 0, 0, 14)
-    charLbl.Position = UDim2.new(0, 0, 0, 45)
-    charLbl.BackgroundTransparency = 1
-    charLbl.TextColor3 = Color3.fromRGB(255, 200, 120)
-    charLbl.Font = Enum.Font.Gotham
-    charLbl.TextSize = 11
-    charLbl.TextStrokeTransparency = 0.4
-    charLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
-    charLbl.Visible = espCharacterEnabled
-    charLbl.ZIndex = 12
-    charLbl.Parent = bb
-
     entry.hpBar = hpBg
     entry.hpFill = hpFill
     entry.distLbl = distLbl
-    entry.charLbl = charLbl
-
-    if espTracersEnabled and hasDrawing() then
-        if not tracerLines[targetPlayer] then
-            tracerLines[targetPlayer] = createTracerLine()
-        end
-    end
 
     espEntries[targetPlayer] = entry
+    syncESP(targetPlayer)
 end
 
-local function syncESP(targetPlayer)
+syncESP = function(targetPlayer)
     local entry = espEntries[targetPlayer]
     if not entry then return end
     local character = targetPlayer.Character
@@ -1964,6 +2162,8 @@ local function syncESP(targetPlayer)
                     if adorn.Adornee ~= part then adorn.Adornee = part end
                     local desiredSize = part.Size + Vector3.new(ESP_PART_PAD, ESP_PART_PAD, ESP_PART_PAD)
                     if adorn.Size ~= desiredSize then adorn.Size = desiredSize end
+                    if adorn.Transparency ~= ESP_PART_TRANSP then adorn.Transparency = ESP_PART_TRANSP end
+                    if adorn.Color3 ~= ESP_OUTLINE_COLOR then adorn.Color3 = ESP_OUTLINE_COLOR end
                 end
             end
         end
@@ -1987,15 +2187,16 @@ local function syncESP(targetPlayer)
     local ratio = 1
     if hum then ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1) end
 
+    local hpCol
+    if ratio > 0.6 then hpCol = Color3.fromRGB(0, 255, 100)
+    elseif ratio > 0.3 then hpCol = Color3.fromRGB(255, 200, 0)
+    else hpCol = Color3.fromRGB(255, 60, 60) end
+
     if entry.hpBar and entry.hpBar.Parent then
         entry.hpBar.Visible = espHealthEnabled
         if espHealthEnabled and entry.hpFill then
             entry.hpFill.Size = UDim2.new(ratio, 0, 1, 0)
-            local col
-            if ratio > 0.6 then col = Color3.fromRGB(0, 255, 0)
-            elseif ratio > 0.3 then col = Color3.fromRGB(255, 200, 0)
-            else col = Color3.fromRGB(255, 60, 60) end
-            entry.hpFill.BackgroundColor3 = col
+            entry.hpFill.BackgroundColor3 = hpCol
         end
     end
 
@@ -2009,36 +2210,9 @@ local function syncESP(targetPlayer)
             end
         end
     end
-
-    if entry.charLbl and entry.charLbl.Parent then
-        entry.charLbl.Visible = espCharacterEnabled
-        if espCharacterEnabled then
-            local possibleAttrs = { "Character", "CharacterName", "CharName", "Form", "Name" }
-            local info = nil
-            for _, attr in ipairs(possibleAttrs) do
-                local ok, val = pcall(function() return character:GetAttribute(attr) end)
-                if ok and type(val) == "string" and val ~= "" then info = val break end
-            end
-            if info then entry.charLbl.Text = info
-            elseif character.Name ~= targetPlayer.Name then entry.charLbl.Text = character.Name
-            else entry.charLbl.Text = "" end
-        end
-    end
-
-    if entry.highlight and entry.highlight.Parent then
-        if espChamsByHp then
-            if ratio > 0.6 then entry.highlight.OutlineColor = ESP_OUTLINE_COLOR
-            elseif ratio > 0.3 then entry.highlight.OutlineColor = Color3.fromRGB(255, 200, 0)
-            else entry.highlight.OutlineColor = Color3.fromRGB(255, 60, 60) end
-        else
-            if entry.highlight.OutlineColor ~= ESP_OUTLINE_COLOR then
-                entry.highlight.OutlineColor = ESP_OUTLINE_COLOR
-            end
-        end
-    end
 end
 
-local function setESP(state)
+setESP = function(state)
     if espEnabled == state then return end
     espEnabled = state
     if state then
@@ -2048,13 +2222,13 @@ local function setESP(state)
         end
     else
         for p, _ in pairs(espEntries) do removeESP(p) end
-        for p, _ in pairs(tracerLines) do destroyTracer(p) end
     end
+    if espToggle then espToggle.set(state) end
     updateGui()
 end
 
 --=====================================================================
--- CORE LOGIC: HITBOX
+-- HITBOX
 --=====================================================================
 
 local function removeHitbox(targetPlayer)
@@ -2133,10 +2307,10 @@ local function updateAllHitboxTransparencies()
 end
 
 --=====================================================================
--- CORE LOGIC: PLAYER LIST
+-- PLAYER LIST
 --=====================================================================
 
-function refreshPlayerList()
+refreshPlayerList = function()
     for _, row in pairs(playerListRows) do
         if row.frame then row.frame:Destroy() end
     end
@@ -2151,7 +2325,7 @@ function refreshPlayerList()
             rowFrame.Size = UDim2.new(1, -10, 0, 36)
             rowFrame.LayoutOrder = idx
             rowFrame.BackgroundColor3 = COL_CARD
-            rowFrame.BackgroundTransparency = 0
+            rowFrame.BackgroundTransparency = CARD_BASE_TRANSP
             rowFrame.BorderSizePixel = 0
             rowFrame.ZIndex = 7
             rowFrame.Parent = playersTab
@@ -2164,6 +2338,8 @@ function refreshPlayerList()
             nameLbl.BackgroundTransparency = 1
             nameLbl.Text = p.Name
             nameLbl.TextColor3 = COL_TEXT
+            nameLbl.TextStrokeTransparency = 0.5
+            nameLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
             nameLbl.Font = Enum.Font.GothamMedium
             nameLbl.TextSize = 12
             nameLbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -2175,10 +2351,12 @@ function refreshPlayerList()
             hitboxBtn.Size = UDim2.new(0, 64, 0, 24)
             hitboxBtn.Position = UDim2.new(1, -132, 0.5, -12)
             hitboxBtn.BackgroundColor3 = hitboxEnabledFor[p] and COL_SUCCESS or COL_CARD
-            hitboxBtn.BackgroundTransparency = 0
+            hitboxBtn.BackgroundTransparency = CARD_BASE_TRANSP
             hitboxBtn.BorderSizePixel = 0
             hitboxBtn.Text = hitboxEnabledFor[p] and "HITBOX: ON" or "HITBOX"
             hitboxBtn.TextColor3 = COL_TEXT
+            hitboxBtn.TextStrokeTransparency = 0.5
+            hitboxBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
             hitboxBtn.Font = Enum.Font.GothamBold
             hitboxBtn.TextSize = 9
             hitboxBtn.AutoButtonColor = false
@@ -2192,11 +2370,13 @@ function refreshPlayerList()
             attBtn.Position = UDim2.new(1, -64, 0.5, -12)
             attBtn.BackgroundColor3 = (persistentAttachActive and persistentAttachTarget == p)
                 and COL_WARNING or COL_ACCENT_D
-            attBtn.BackgroundTransparency = 0
+            attBtn.BackgroundTransparency = CARD_BASE_TRANSP
             attBtn.BorderSizePixel = 0
             attBtn.Text = (persistentAttachActive and persistentAttachTarget == p)
                 and "STOP" or "ATTACH"
             attBtn.TextColor3 = COL_TEXT
+            attBtn.TextStrokeTransparency = 0.5
+            attBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
             attBtn.Font = Enum.Font.GothamBold
             attBtn.TextSize = 9
             attBtn.AutoButtonColor = false
@@ -2211,11 +2391,11 @@ function refreshPlayerList()
 
             attBtn.MouseButton1Click:Connect(function()
                 if persistentAttachActive and persistentAttachTarget == p then
-                    stopPersistentAttach(true)
+                    if stopPersistentAttach then stopPersistentAttach(true) end
                 else
                     startPersistentAttach(p)
                 end
-                refreshPlayerList()
+                if refreshPlayerList then refreshPlayerList() end
             end)
 
             playerListRows[p] = { frame = rowFrame, hitboxBtn = hitboxBtn, attachBtn = attBtn }
@@ -2224,7 +2404,7 @@ function refreshPlayerList()
 end
 
 --=====================================================================
--- CORE LOGIC: AUTO BLACK FLASH
+-- AUTO BLACK FLASH
 --=====================================================================
 
 local function pressKeyOnce(keyCode, holdTime)
@@ -2267,17 +2447,18 @@ local function triggerAutoBlackFlash()
     end)
 end
 
-local function setAutoBlackFlash(state)
+setAutoBlackFlash = function(state)
     autoBlackFlashActive = state
     if not state then
         autoBfRunning = false
         autoBfIgnoreUntil = 0
     end
+    if autoBfToggle then autoBfToggle.set(state) end
     updateGui()
 end
 
 --=====================================================================
--- CORE LOGIC: MACRO
+-- MACRO
 --=====================================================================
 
 local function setMacroStatus(text)
@@ -2321,9 +2502,39 @@ local function stopMacroRecording()
     updateMacroButtons()
 end
 
+stopMacroPlayback = function()
+    if not macroPlaying then return end
+    macroPlaying = false
+    releaseAllMacroKeys()
+    macroPlayIndex = 1
+    macroKeyPlayIndex = 1
+    local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    local hum = character and character:FindFirstChildOfClass("Humanoid")
+    if hrp then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if hum then
+        pcall(function() hum.PlatformStand = false end)
+        if not lockOnEnabled then
+            pcall(function() hum.AutoRotate = true end)
+        end
+    end
+    if bodyVelocity and bodyVelocity.Parent then
+        pcall(function() bodyVelocity.Velocity = Vector3.zero end)
+    end
+    lastFlyEndTime = os.clock()
+    setMacroStatus(string.format("Stopped (%d pos, %d keys)",
+        #macroFrames, #macroKeyEvents))
+    updateMacroButtons()
+end
+
 local function startMacroRecording()
     if macroPlaying then stopMacroPlayback() end
-    if persistentAttachActive then stopPersistentAttach(true) end
+    if persistentAttachActive and stopPersistentAttach then stopPersistentAttach(true) end
     if tpAttachActive then stopTpAttach() end
     macroFrames = {}
     macroKeyEvents = {}
@@ -2338,26 +2549,6 @@ local function startMacroRecording()
     updateMacroButtons()
 end
 
-local function stopMacroPlayback()
-    if not macroPlaying then return end
-    macroPlaying = false
-    releaseAllMacroKeys()
-    macroPlayIndex = 1
-    macroKeyPlayIndex = 1
-    local character = player.Character
-    local hum = character and character:FindFirstChildOfClass("Humanoid")
-    if hum then
-        pcall(function() hum.PlatformStand = false end)
-        pcall(function() hum.AutoRotate = true end)
-    end
-    if bodyVelocity and bodyVelocity.Parent then
-        pcall(function() bodyVelocity.Velocity = Vector3.zero end)
-    end
-    setMacroStatus(string.format("Stopped (%d pos, %d keys)",
-        #macroFrames, #macroKeyEvents))
-    updateMacroButtons()
-end
-
 local function startMacroPlayback()
     if #macroFrames == 0 and #macroKeyEvents == 0 then
         setMacroStatus("Empty — record first!")
@@ -2365,7 +2556,7 @@ local function startMacroPlayback()
     end
     if macroRecording then stopMacroRecording() end
     if flying then disableFly() end
-    if persistentAttachActive then stopPersistentAttach(true) end
+    if persistentAttachActive and stopPersistentAttach then stopPersistentAttach(true) end
     if tpAttachActive then stopTpAttach() end
 
     macroPlaying = true
@@ -2378,6 +2569,177 @@ local function startMacroPlayback()
 end
 
 --=====================================================================
+-- CONFIG
+--=====================================================================
+
+local function setConfigStatus(text, col)
+    if configStatusLabel then
+        configStatusLabel.Text = text
+        configStatusLabel.TextColor3 = col or COL_TEXT_DIM
+    end
+end
+
+saveConfig = function(silent)
+    if type(writefile) ~= "function" then
+        setConfigStatus("Config: writefile unavailable", COL_DANGER)
+        return false
+    end
+
+    local data = {
+        baseSpeed = baseSpeed,
+        attachSpeed = ATTACH_APPROACH_SPEED,
+        attachDist = persistentAttachDist,
+        espEnabled = espEnabled,
+        espHealth = espHealthEnabled,
+        espDistance = espDistanceEnabled,
+        fovEnabled = fovChangerEnabled,
+        fovValue = fovChangerValue,
+        uiTransparency = uiTransparency,
+        antiStun = noStunAlwaysActive,
+        autoBf = autoBlackFlashActive,
+        hitboxSize = hitboxSize,
+        hitboxTransparency = hitboxTransparency,
+        lockOnEnabled = lockOnEnabled,
+        lockOnKey = lockOnKey.Name,
+        lockOnMaxDist = LOCK_ON_MAX_DIST,
+        macroLoop = macroPlayLoop,
+    }
+
+    local okEncode, encoded = pcall(function() return HttpService:JSONEncode(data) end)
+    if not okEncode or not encoded then
+        setConfigStatus("Config: encode failed", COL_DANGER)
+        return false
+    end
+
+    local okWrite = pcall(function() writefile(CONFIG_FILE, encoded) end)
+    if okWrite then
+        setConfigStatus("Config saved (" .. os.date("%H:%M:%S") .. ")", COL_SUCCESS)
+        if not silent then
+            print("[ButuzHub] Config saved to " .. CONFIG_FILE)
+        end
+        return true
+    else
+        setConfigStatus("Config: write error", COL_DANGER)
+        return false
+    end
+end
+
+loadConfig = function(silent)
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        setConfigStatus("Config: readfile unavailable", COL_DANGER)
+        return false
+    end
+    if not isfile(CONFIG_FILE) then
+        setConfigStatus("Config: file not found", COL_WARNING)
+        return false
+    end
+
+    local okRead, raw = pcall(function() return readfile(CONFIG_FILE) end)
+    if not okRead or type(raw) ~= "string" or raw == "" then
+        setConfigStatus("Config: read error", COL_DANGER)
+        return false
+    end
+
+    local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not okDecode or type(data) ~= "table" then
+        setConfigStatus("Config: decode failed", COL_DANGER)
+        return false
+    end
+
+    if type(data.baseSpeed) == "number" then
+        baseSpeed = math.clamp(math.floor(data.baseSpeed), MIN_SPEED, MAX_SPEED)
+        if speedSlider then speedSlider.set(baseSpeed) end
+    end
+    if type(data.attachSpeed) == "number" then
+        ATTACH_APPROACH_SPEED = math.clamp(math.floor(data.attachSpeed), ATTACH_MIN_SPEED, ATTACH_MAX_SPEED)
+        if attachSpeedSlider then attachSpeedSlider.set(ATTACH_APPROACH_SPEED) end
+    end
+    if type(data.attachDist) == "number" then
+        persistentAttachDist = math.clamp(data.attachDist, 0, 5)
+        if attachDistSlider then attachDistSlider.set(persistentAttachDist) end
+    end
+    if type(data.espHealth) == "boolean" then
+        espHealthEnabled = data.espHealth
+        if healthToggle then healthToggle.set(espHealthEnabled) end
+        refreshESPEntries()
+    end
+    if type(data.espDistance) == "boolean" then
+        espDistanceEnabled = data.espDistance
+        if distanceToggle then distanceToggle.set(espDistanceEnabled) end
+        refreshESPEntries()
+    end
+    if type(data.espEnabled) == "boolean" then
+        if data.espEnabled ~= espEnabled then setESP(data.espEnabled)
+        elseif espToggle then espToggle.set(espEnabled) end
+    end
+    if type(data.fovValue) == "number" then
+        fovChangerValue = math.clamp(math.floor(data.fovValue), FOV_CHANGER_MIN, FOV_CHANGER_MAX)
+        if fovSlider then fovSlider.set(fovChangerValue) end
+    end
+    if type(data.fovEnabled) == "boolean" then
+        fovChangerEnabled = data.fovEnabled
+        if fovToggle then fovToggle.set(fovChangerEnabled) end
+        if not fovChangerEnabled then
+            local cam = workspace.CurrentCamera
+            if cam and baseFov then cam.FieldOfView = baseFov end
+        end
+    end
+    if type(data.uiTransparency) == "number" then
+        applyUITransparency(math.clamp(data.uiTransparency, 0, 1))
+        if uiTranspSlider then uiTranspSlider.set(uiTransparency) end
+    end
+    if type(data.antiStun) == "boolean" then
+        if data.antiStun ~= noStunAlwaysActive then setAntiStunAlways(data.antiStun)
+        elseif noStunToggle then noStunToggle.set(noStunAlwaysActive) end
+    end
+    if type(data.autoBf) == "boolean" then
+        if data.autoBf ~= autoBlackFlashActive then setAutoBlackFlash(data.autoBf)
+        elseif autoBfToggle then autoBfToggle.set(autoBlackFlashActive) end
+    end
+    if type(data.hitboxSize) == "number" then
+        hitboxSize = math.clamp(math.floor(data.hitboxSize), HITBOX_MIN_SIZE, HITBOX_MAX_SIZE)
+        if hitboxSizeSlider then hitboxSizeSlider.set(hitboxSize) end
+        updateAllHitboxSizes()
+    end
+    if type(data.hitboxTransparency) == "number" then
+        hitboxTransparency = math.clamp(data.hitboxTransparency, 0, 1)
+        if hitboxTranspSlider then hitboxTranspSlider.set(hitboxTransparency) end
+        updateAllHitboxTransparencies()
+    end
+    if type(data.lockOnKey) == "string" then
+        local kc = Enum.KeyCode[data.lockOnKey]
+        if kc then lockOnKey = kc end
+        updateLockOnKeyUI()
+    end
+    if type(data.lockOnMaxDist) == "number" then
+        LOCK_ON_MAX_DIST = math.clamp(math.floor(data.lockOnMaxDist), LOCK_ON_DIST_MIN, LOCK_ON_DIST_MAX)
+        if lockOnDistSlider then lockOnDistSlider.set(LOCK_ON_MAX_DIST) end
+    end
+    if type(data.lockOnEnabled) == "boolean" then
+        if data.lockOnEnabled then
+            local t = getLockOnTarget()
+            if t then startLockOn(t) else lockOnEnabled = true updateLockOnUI() end
+        else
+            stopLockOn()
+        end
+    end
+    if type(data.macroLoop) == "boolean" then
+        macroPlayLoop = data.macroLoop
+        if macroLoopToggle then macroLoopToggle.set(macroPlayLoop) end
+    end
+
+    updateGui()
+    setConfigStatus("Config loaded (" .. os.date("%H:%M:%S") .. ")", COL_SUCCESS)
+    if not silent then
+        print("[ButuzHub] Config loaded from " .. CONFIG_FILE)
+    end
+    return true
+end
+
+saveConfigBtn.MouseButton1Click:Connect(function() saveConfig(false) end)
+loadConfigBtn.MouseButton1Click:Connect(function() loadConfig(false) end)
+
+--=====================================================================
 -- WIRE CALLBACKS
 --=====================================================================
 
@@ -2388,24 +2750,16 @@ attachDistSlider.onChange = function(v) persistentAttachDist = v end
 
 tpBehindBtn.MouseButton1Click:Connect(function() teleportBehindAimedPlayer() end)
 detachBtn.MouseButton1Click:Connect(function()
-    if persistentAttachActive then stopPersistentAttach(true) end
+    if persistentAttachActive and stopPersistentAttach then stopPersistentAttach(true) end
     if tpAttachActive then stopTpAttach() end
-    refreshPlayerList()
+    if refreshPlayerList then refreshPlayerList() end
     updateGui()
 end)
 
 espToggle.onChange = function(v) setESP(v) end
-for id, toggle in pairs(espToggles) do
-    local def = nil
-    for _, d in ipairs(espFeatureDefs) do
-        if d.id == id then def = d break end
-    end
-    if def then
-        toggle.onChange = function(v) def.set(v) end
-    end
-end
-fullbrightToggle.onChange = function(v) fullbrightEnabled = v applyFullbright() end
-noFogToggle.onChange = function(v) noFogEnabled = v applyNoFog() end
+healthToggle.onChange = function(v) espHealthEnabled = v refreshESPEntries() end
+distanceToggle.onChange = function(v) espDistanceEnabled = v refreshESPEntries() end
+
 fovToggle.onChange = function(v)
     fovChangerEnabled = v
     if not v then
@@ -2415,43 +2769,29 @@ fovToggle.onChange = function(v)
 end
 fovSlider.onChange = function(v) fovChangerValue = v end
 
-noStunToggle.onChange = function(v)
-    noStunAlwaysActive = v
-    local character = player.Character
-    local hum = character and character:FindFirstChildOfClass("Humanoid")
+noStunToggle.onChange = function(v) setAntiStunAlways(v) end
+
+lockOnToggle.onChange = function(v)
     if v then
-        if character then
-            applyNoStun(character, flying, true)
-            attachReactiveNoStun(character)
-        end
-        if hum then
-            pcall(function()
-                local st = hum:GetState()
-                if st == Enum.HumanoidStateType.Physics
-                   or st == Enum.HumanoidStateType.Stunned
-                   or st == Enum.HumanoidStateType.FallingDown then
-                    hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-                end
-            end)
+        if lockOnEnabled then return end
+        local target = getLockOnTarget()
+        if target then startLockOn(target)
+        else
+            lockOnEnabled = true
+            lockOnTarget = nil
+            local cam = workspace.CurrentCamera
+            if cam then lockOnLookVec = cam.CFrame.LookVector end
+            updateLockOnUI()
         end
     else
-        if hum and not (flying and NOSTUN_IN_FLIGHT) then
-            restoreNoStun(character)
-        end
+        stopLockOn()
     end
-    updateGui()
 end
 
 autoBfToggle.onChange = function(v) setAutoBlackFlash(v) end
 
-hitboxSizeSlider.onChange = function(v)
-    hitboxSize = v
-    updateAllHitboxSizes()
-end
-hitboxTranspSlider.onChange = function(v)
-    hitboxTransparency = v
-    updateAllHitboxTransparencies()
-end
+hitboxSizeSlider.onChange = function(v) hitboxSize = v updateAllHitboxSizes() end
+hitboxTranspSlider.onChange = function(v) hitboxTransparency = v updateAllHitboxTransparencies() end
 
 allOnBtn.MouseButton1Click:Connect(function()
     for _, p in ipairs(Players:GetPlayers()) do
@@ -2459,9 +2799,7 @@ allOnBtn.MouseButton1Click:Connect(function()
     end
 end)
 allOffBtn.MouseButton1Click:Connect(function()
-    for _, p in ipairs(Players:GetPlayers()) do
-        setHitboxFor(p, false)
-    end
+    for _, p in ipairs(Players:GetPlayers()) do setHitboxFor(p, false) end
 end)
 
 macroRecBtn.MouseButton1Click:Connect(function()
@@ -2481,15 +2819,42 @@ macroLoopToggle.onChange = function(v) macroPlayLoop = v end
 --=====================================================================
 
 UserInputService.InputBegan:Connect(function(input, gp)
+    if input.UserInputType == Enum.UserInputType.Keyboard
+       or input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.MouseButton2
+       or input.UserInputType == Enum.UserInputType.MouseButton3 then
+        lastActionKeyTime = os.clock()
+    end
+
     if gp then return end
 
+    if listeningForKey then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode == Enum.KeyCode.Escape then
+                listeningForKey = false
+                updateLockOnKeyUI()
+            elseif input.KeyCode == Enum.KeyCode.Backspace then
+                lockOnKey = DEFAULT_LOCK_KEY
+                listeningForKey = false
+                updateLockOnKeyUI()
+                saveConfig(true)
+            else
+                lockOnKey = input.KeyCode
+                listeningForKey = false
+                updateLockOnKeyUI()
+                saveConfig(true)
+            end
+        end
+        return
+    end
+
     if input.UserInputType == Enum.UserInputType.Keyboard then
-        lastActionKeyTime = os.clock()
         if macroRecording
            and input.KeyCode ~= Enum.KeyCode.F6
            and input.KeyCode ~= Enum.KeyCode.F7
            and input.KeyCode ~= Enum.KeyCode.F8
-           and input.KeyCode ~= GUI_TOGGLE_KEY then
+           and input.KeyCode ~= GUI_TOGGLE_KEY
+           and input.KeyCode ~= lockOnKey then
             table.insert(macroKeyEvents, {
                 t = os.clock() - macroStartTime,
                 key = input.KeyCode,
@@ -2502,7 +2867,10 @@ UserInputService.InputBegan:Connect(function(input, gp)
         window.Visible = not window.Visible
         return
     end
-
+    if input.KeyCode == lockOnKey then
+        toggleLockOn()
+        return
+    end
     if input.KeyCode == Enum.KeyCode.F8 then
         if macroRecording then stopMacroRecording() end
         if macroPlaying then stopMacroPlayback() end
@@ -2537,7 +2905,8 @@ UserInputService.InputEnded:Connect(function(input)
         if input.KeyCode ~= Enum.KeyCode.F6
            and input.KeyCode ~= Enum.KeyCode.F7
            and input.KeyCode ~= Enum.KeyCode.F8
-           and input.KeyCode ~= GUI_TOGGLE_KEY then
+           and input.KeyCode ~= GUI_TOGGLE_KEY
+           and input.KeyCode ~= lockOnKey then
             table.insert(macroKeyEvents, {
                 t = os.clock() - macroStartTime,
                 key = input.KeyCode,
@@ -2550,32 +2919,23 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 --=====================================================================
--- NO-STUN (Stepped)
+-- ANTI-STUN (Stepped)
 --=====================================================================
 
 RunService.Stepped:Connect(function()
-    if not (noStunAlwaysActive or (NOSTUN_IN_FLIGHT and flying) or macroPlaying) then return end
+    if not noStunAlwaysActive then return end
     local character = player.Character
     if not character then return end
-
-    applyNoStun(character, flying or macroPlaying, true)
-
-    if flying or macroPlaying then
-        local hum = character:FindFirstChildOfClass("Humanoid")
-        if hum and not hum.PlatformStand then hum.PlatformStand = true end
-    end
-
-    if not tpAttachActive and not persistentAttachActive and not macroPlaying then
-        local hum = character:FindFirstChildOfClass("Humanoid")
-        if hum and not hum.AutoRotate then hum.AutoRotate = true end
-    end
+    if isAllowPlatformStandContext() then return end
+    tryEscapeStun(character)
 end)
 
 --=====================================================================
--- MAIN LOOP
+-- MAIN LOOP (Macro / Attach / TP / Fly)
 --=====================================================================
 
 RunService.RenderStepped:Connect(function(dt)
+    -- MACRO RECORDING
     if macroRecording then
         local now = os.clock()
         if now - macroLastRecordTime >= MACRO_RECORD_INTERVAL then
@@ -2588,6 +2948,7 @@ RunService.RenderStepped:Connect(function(dt)
         end
     end
 
+    -- MACRO PLAYBACK
     if macroPlaying then
         local character = player.Character
         local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -2641,7 +3002,6 @@ RunService.RenderStepped:Connect(function(dt)
             local targetCF = CFrame.lookAt(targetPos, targetPos + look)
 
             hum.AutoRotate = false
-            hum.PlatformStand = true
             hrp.Anchored = false
 
             ensureMovers(hrp)
@@ -2653,13 +3013,11 @@ RunService.RenderStepped:Connect(function(dt)
                 bodyVelocity.Velocity = Vector3.zero
             end
             bodyGyro.CFrame = targetCF
-        else
-            hum.AutoRotate = false
-            hum.PlatformStand = true
         end
         return
     end
 
+    -- ATTACH
     if persistentAttachActive then
         local tChar = persistentAttachTarget and persistentAttachTarget.Character
         local tHRP  = tChar and tChar:FindFirstChild("HumanoidRootPart")
@@ -2672,10 +3030,7 @@ RunService.RenderStepped:Connect(function(dt)
         if not tHRP or not tHum or tHum.Health <= 0 then return end
 
         local attachCF = getFrontCFrame(tHRP)
-        if mHum then
-            mHum.AutoRotate = false
-            mHum.PlatformStand = true
-        end
+        if mHum then mHum.AutoRotate = false end
         mHRP.Anchored = false
 
         if persistentAttachPhase == "approaching" then
@@ -2703,6 +3058,7 @@ RunService.RenderStepped:Connect(function(dt)
         return
     end
 
+    -- TP BEHIND
     if tpAttachActive then
         if os.clock() >= tpAttachEndTime then
             stopTpAttach()
@@ -2728,6 +3084,7 @@ RunService.RenderStepped:Connect(function(dt)
         return
     end
 
+    -- FLY (без PlatformStand)
     if not flying then return end
     local character = player.Character
     if not character then return end
@@ -2736,7 +3093,6 @@ RunService.RenderStepped:Connect(function(dt)
     if not hrp or not hum then return end
 
     ensureMovers(hrp)
-    if not hum.PlatformStand then hum.PlatformStand = true end
     if hrp.Anchored then hrp.Anchored = false end
 
     local now = os.clock()
@@ -2797,21 +3153,10 @@ RunService.RenderStepped:Connect(function(dt)
 end)
 
 --=====================================================================
--- TRACERS + FOV LOOP
+-- FOV LOOP
 --=====================================================================
 
 RunService.RenderStepped:Connect(function()
-    if hasDrawing() then
-        if not espEnabled or not espTracersEnabled then
-            for _, line in pairs(tracerLines) do
-                pcall(function() line.Visible = false end)
-            end
-        else
-            for p, _ in pairs(tracerLines) do
-                updateTracerForPlayer(p)
-            end
-        end
-    end
     if fovChangerEnabled and not flying then
         local cam = workspace.CurrentCamera
         if cam and math.abs(cam.FieldOfView - fovChangerValue) > 0.1 then
@@ -2830,17 +3175,17 @@ Players.PlayerRemoving:Connect(function(p)
     hitboxEnabledFor[p] = nil
     removeHitbox(p)
     removeESP(p)
-    destroyTracer(p)
     if tpAttachTarget == p then stopTpAttach() end
     if persistentAttachTarget == p or persistentAttachRememberTarget == p then
-        stopPersistentAttach(true)
+        if stopPersistentAttach then stopPersistentAttach(true) end
     end
+    if lockOnTarget == p then stopLockOn() end
     refreshPlayerList()
 end)
 
 task.spawn(function()
     while true do
-        task.wait(0.25)
+        task.wait(0.15)
         pcall(function()
             if espEnabled then
                 for _, p in ipairs(Players:GetPlayers()) do
@@ -2871,9 +3216,8 @@ task.spawn(function()
                     end
                 end
             end
-            if activeTab == "players" then
-                refreshPlayerList()
-            end
+            if activeTab == "players" then refreshPlayerList() end
+            if lockOnEnabled then updateLockOnUI() end
         end)
     end
 end)
@@ -2911,7 +3255,7 @@ player.CharacterAdded:Connect(function()
         persistentAttachRememberTarget = rememberAttach
         updateGui()
     else
-        stopPersistentAttach(false)
+        if stopPersistentAttach then stopPersistentAttach(false) end
     end
 
     animCache = {}
@@ -2919,9 +3263,8 @@ player.CharacterAdded:Connect(function()
     task.spawn(function()
         task.wait(0.1)
         local char = player.Character
-        if char then
+        if char and noStunAlwaysActive then
             attachReactiveNoStun(char)
-            if noStunAlwaysActive then applyNoStun(char, false, false) end
         end
     end)
 
@@ -2947,7 +3290,7 @@ player.CharacterAdded:Connect(function()
     end
 end)
 
-if player.Character then
+if player.Character and noStunAlwaysActive then
     task.spawn(function()
         task.wait(0.1)
         if player.Character then attachReactiveNoStun(player.Character) end
@@ -2961,4 +3304,16 @@ end
 refreshPlayerList()
 updateGui()
 updateMacroButtons()
-print("[ButuzHub] Готово: Fixed ZIndex · High Contrast · Cat BG toggle · UI Opacity")
+updateLockOnKeyUI()
+updateLockOnUI()
+
+task.spawn(function()
+    task.wait(0.2)
+    pcall(function()
+        if type(isfile) == "function" and isfile(CONFIG_FILE) then
+            loadConfig(true)
+        end
+    end)
+end)
+
+print("[ButuzHub] Готово: Fly без PlatformStand + Safe Anti-Stun + Lock-On Range + Config")
