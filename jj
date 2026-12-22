@@ -1,6 +1,6 @@
 --=====================================================================
--- ButuzHub — Anti-Stun v1 restored + new COMBAT functions
--- (WalkSpeed/JumpPower override, Infinite Jump, Auto Attack)
+-- ButuzHub — Anti-Stun v3 (never touches dashes) + Fly without PlatformStand
+-- + Lock-On with Range Slider + Bindable Lock-On + Config + Cat BG
 --=====================================================================
 
 local Players          = game:GetService("Players")
@@ -32,7 +32,6 @@ local DEFAULT_LOCK_KEY = Enum.KeyCode.LeftAlt
 
 local FOV_BOOST        = 95
 local FOV_LERP_SPEED   = 8
-local NOSTUN_IN_FLIGHT = true
 
 local TP_BEHIND_DISTANCE = 3.5
 local TP_BEHIND_COOLDOWN = 0.5
@@ -54,10 +53,10 @@ local AUTO_BF_KEY           = Enum.KeyCode.Three
 local AUTO_BF_DELAY         = 0.37
 local AUTO_BF_IGNORE_WINDOW = 0.15
 
--- Anti-Stun v1
-local VELOCITY_MOVER_KILL_THRESHOLD = 5
-local ACTION_KEY_GRACE              = 0.4
-local ACTION_VELOCITY_MIN           = 20
+-- Anti-Stun v3
+local RESCUE_COOLDOWN     = 0.12
+local STUN_INPUT_GRACE    = 0.3
+local STUN_VELOCITY_THRESH = 8
 
 local MACRO_RECORD_INTERVAL = 1 / 20
 local CONFIG_FILE           = "butuzhub_config.json"
@@ -121,9 +120,12 @@ local baseFov          = nil
 local rubberbandTimer  = 0
 local lastFlyPos       = nil
 local lastFlyTime      = 0
+local lastFlyEndTime   = 0
 
 local reactiveNoStunAttached = setmetatable({}, { __mode = "k" })
-local lastActionKeyTime = 0
+local lastStunScan = 0
+local lastRescueTime = 0
+local lastInputTime = 0
 
 local hitboxSize         = HITBOX_DEFAULT_SIZE
 local hitboxTransparency = HITBOX_DEFAULT_TRANSP
@@ -160,16 +162,6 @@ local lockOnKey        = DEFAULT_LOCK_KEY
 local lockOnLookVec    = nil
 local listeningForKey  = false
 
--- NEW COMBAT functions
-local walkSpeedOverrideEnabled = false
-local walkSpeedOverrideValue   = 16
-local jumpPowerOverrideEnabled = false
-local jumpPowerOverrideValue   = 50
-local infiniteJumpEnabled      = false
-local autoAttackEnabled        = false
-local autoAttackInterval       = 0.15
-local lastAutoAttack           = 0
-
 local playerListRows = {}
 local configStatusLabel = nil
 local lockOnKeyBtn      = nil
@@ -204,24 +196,8 @@ local loadConfig
 local setESP
 local setAutoBlackFlash
 local setAntiStunAlways
+local tryEscapeStun
 local getLockOnTarget
-local isLikelyInAction
-
---=====================================================================
--- HELPERS (v1)
---=====================================================================
-
-isLikelyInAction = function()
-    local char = player.Character
-    if not char then return false end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if hrp then
-        local vel = hrp.AssemblyLinearVelocity
-        if vel and vel.Magnitude > ACTION_VELOCITY_MIN then return true end
-    end
-    if (os.clock() - lastActionKeyTime) < ACTION_KEY_GRACE then return true end
-    return false
-end
 
 print("[ButuzHub] Скрипт запущен")
 
@@ -240,7 +216,7 @@ screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = playerGui
 
 local WINDOW_W = 520
-local WINDOW_H = 700
+local WINDOW_H = 560
 
 local window = Instance.new("Frame")
 window.Name = "MainWindow"
@@ -274,7 +250,10 @@ border.Thickness = 1.5
 border.Transparency = 0.35
 border.Parent = window
 
+--=====================================================================
 -- CAT BACKGROUND
+--=====================================================================
+
 local function applyCatBackground(frame, cornerRadius)
     local GUI_BG_URL = "https://cdn.discordapp.com/attachments/1526704487757250721/1584547668279955597/515230A3-1BCD-4B10-8A07-998E0BC9921A.png?ex=6b2a6c83&is=6b291b03&hm=b1a999349b305f34da0c935a91b77138efcfd16900f0cd7faef93798d9976211&"
     local GUI_BG_CACHE_FILE = "butuzhub_cat_bg.png"
@@ -345,7 +324,10 @@ end
 
 applyCatBackground(window, 12)
 
+--=====================================================================
 -- TITLE BAR
+--=====================================================================
+
 local titleBar = Instance.new("Frame")
 titleBar.Name = "TitleBar"
 titleBar.Size = UDim2.new(1, 0, 0, 40)
@@ -407,7 +389,10 @@ closeBtn.ZIndex = 6
 closeBtn.Parent = titleBar
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
--- TABS
+--=====================================================================
+-- TAB BAR / CONTAINER
+--=====================================================================
+
 local tabBar = Instance.new("Frame")
 tabBar.Name = "TabBar"
 tabBar.Size = UDim2.new(1, 0, 0, 40)
@@ -428,7 +413,10 @@ tabContainer.ZIndex = 5
 tabContainer.Parent = window
 Instance.new("UICorner", tabContainer).CornerRadius = UDim.new(0, 12)
 
+--=====================================================================
 -- UI TRANSPARENCY
+--=====================================================================
+
 local uiTransparency = 0
 local transparencyTargets = {}
 
@@ -488,7 +476,10 @@ UserInputService.InputEnded:Connect(function(input)
     end
 end)
 
--- TABS CREATION
+--=====================================================================
+-- TABS
+--=====================================================================
+
 local tabs = {}
 local activeTab = nil
 
@@ -559,7 +550,10 @@ tabs.move.btn.BackgroundColor3 = COL_ACCENT_D
 tabs.move.btn.TextColor3 = COL_TEXT
 activeTab = "move"
 
+--=====================================================================
 -- WIDGETS
+--=====================================================================
+
 local function addHeader(tab, order, text)
     local header = Instance.new("TextLabel")
     header.Size = UDim2.new(1, -10, 0, 22)
@@ -672,6 +666,7 @@ local function makeToggle(parent, order, text, initial)
 end
 
 local activeSlider = nil
+
 local function makeSlider(parent, order, opts)
     local slider = { onChange = nil, value = opts.value }
     local min, max = opts.min, opts.max
@@ -835,7 +830,10 @@ local function makeButton(parent, order, text, color, height)
     return btn
 end
 
+--=====================================================================
 -- TAB: MOVE
+--=====================================================================
+
 local moveCounter = 0
 local function moveOrder() moveCounter = moveCounter + 1; return moveCounter end
 
@@ -867,7 +865,7 @@ local hint = Instance.new("TextLabel")
 hint.Size = UDim2.new(1, -10, 0, 44)
 hint.LayoutOrder = moveOrder()
 hint.BackgroundTransparency = 1
-hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro | F1 — GUI | Lock-On — LeftAlt"
+hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro | F1 — GUI | Lock-On — LeftAlt (в COMBAT)"
 hint.TextColor3 = COL_TEXT_DIM
 hint.TextStrokeTransparency = 0.5
 hint.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
@@ -879,7 +877,10 @@ hint.TextYAlignment = Enum.TextYAlignment.Top
 hint.ZIndex = 7
 hint.Parent = moveTab
 
+--=====================================================================
 -- TAB: VISUAL
+--=====================================================================
+
 local visCounter = 0
 local function visOrder() visCounter = visCounter + 1; return visCounter end
 
@@ -929,12 +930,15 @@ local configStatusPad = Instance.new("UIPadding")
 configStatusPad.PaddingLeft = UDim.new(0, 12)
 configStatusPad.Parent = configStatusLabel
 
+--=====================================================================
 -- TAB: COMBAT
+--=====================================================================
+
 local cbCounter = 0
 local function cbOrder() cbCounter = cbCounter + 1; return cbCounter end
 
 addHeader(combatTab, cbOrder(), "ANTI-STUN")
-local noStunToggle = makeToggle(combatTab, cbOrder(), "Anti-Stun (v1)", false)
+local noStunToggle = makeToggle(combatTab, cbOrder(), "Anti-Stun (Only Real Stuns)", false)
 
 addHeader(combatTab, cbOrder(), "LOCK-ON")
 local lockOnToggle = makeToggle(combatTab, cbOrder(), "Lock-On", false)
@@ -1043,33 +1047,10 @@ allOffBtn.Parent = hbBtnRow
 Instance.new("UICorner", allOffBtn).CornerRadius = UDim.new(0, 6)
 addTransp(allOffBtn)
 
--- NEW: MOVEMENT OVERRIDE
-addHeader(combatTab, cbOrder(), "MOVEMENT OVERRIDE")
-local walkSpeedToggle = makeToggle(combatTab, cbOrder(), "Override WalkSpeed", false)
-local walkSpeedSlider = makeSlider(combatTab, cbOrder(), {
-    value = walkSpeedOverrideValue, min = 1, max = 200,
-    barColor = COL_SUCCESS,
-    format = function(v) return "WalkSpeed: " .. v end,
-})
-local jumpPowerToggle = makeToggle(combatTab, cbOrder(), "Override JumpPower", false)
-local jumpPowerSlider = makeSlider(combatTab, cbOrder(), {
-    value = jumpPowerOverrideValue, min = 10, max = 400,
-    barColor = COL_SUCCESS,
-    format = function(v) return "JumpPower: " .. v end,
-})
-local infiniteJumpToggle = makeToggle(combatTab, cbOrder(), "Infinite Jump  [Hold Space]", false)
-
--- NEW: AUTO ATTACK
-addHeader(combatTab, cbOrder(), "AUTO ATTACK")
-local autoAttackToggle = makeToggle(combatTab, cbOrder(), "Auto Attack (M1 Spam)", false)
-local autoAttackSlider = makeSlider(combatTab, cbOrder(), {
-    value = autoAttackInterval, min = 0.05, max = 1.0,
-    barColor = COL_DANGER,
-    snapStep = 0.01,
-    format = function(v) return string.format("Interval: %.2fs", v) end,
-})
-
+--=====================================================================
 -- TAB: PLAYERS
+--=====================================================================
+
 local playersHeader = Instance.new("TextLabel")
 playersHeader.Size = UDim2.new(1, -10, 0, 20)
 playersHeader.LayoutOrder = 1
@@ -1084,7 +1065,10 @@ playersHeader.TextXAlignment = Enum.TextXAlignment.Left
 playersHeader.ZIndex = 7
 playersHeader.Parent = playersTab
 
+--=====================================================================
 -- TAB: MACRO
+--=====================================================================
+
 local macCounter = 0
 local function macOrder() macCounter = macCounter + 1; return macCounter end
 
@@ -1170,7 +1154,10 @@ macroInfo.TextYAlignment = Enum.TextYAlignment.Top
 macroInfo.ZIndex = 7
 macroInfo.Parent = macroTab
 
+--=====================================================================
 -- ANIMATIONS
+--=====================================================================
+
 local function getAnimator()
     local character = player.Character
     if not character then return nil end
@@ -1220,7 +1207,7 @@ local function stopAllAnimations()
 end
 
 --=====================================================================
--- ANTI-STUN v1 (восстановлено)
+-- ANTI-STUN v3 — вмешивается ТОЛЬКО когда игрок реально застрял
 --=====================================================================
 
 local OWN_MOVER_NAMES = {
@@ -1229,130 +1216,127 @@ local OWN_MOVER_NAMES = {
     ["ButuzHub_TpAttachGyro"] = true,
 }
 
-local HOSTILE_MOVER_CLASSES = {
-    BodyPosition  = true,
-    AlignPosition = true,
-    BodyForce     = true,
-    BodyThrust    = true,
-    VectorForce   = true,
-    Torque        = true,
+local STUN_KEYWORDS = {
+    "stun", "ragdoll", "frozen", "freeze", "grabbed", "grab",
+    "web", "bound", "bind", "knockdown", "downed", "hitstun",
+    "immobil", "paralyz", "restrain", "cannotmove", "cantmove",
 }
 
-local function isHostileMover(obj)
-    if not obj then return false end
-    if OWN_MOVER_NAMES[obj.Name] then return false end
-    local cls = obj.ClassName
-    if HOSTILE_MOVER_CLASSES[cls] then return true end
-    if cls == "BodyVelocity" then
-        local v = obj.Velocity
-        return v ~= nil and v.Magnitude < VELOCITY_MOVER_KILL_THRESHOLD
-    end
-    if cls == "LinearVelocity" then
-        local v = obj.VectorVelocity
-        return v ~= nil and v.Magnitude < VELOCITY_MOVER_KILL_THRESHOLD
+local function hasStunKeyword(str)
+    if not str then return false end
+    local l = string.lower(str)
+    for _, kw in ipairs(STUN_KEYWORDS) do
+        if string.find(l, kw, 1, true) then return true end
     end
     return false
 end
 
-local function destroyHostileMovers(hrp)
-    if not hrp then return end
-    for _, obj in ipairs(hrp:GetChildren()) do
-        if isHostileMover(obj) then
-            pcall(function() obj:Destroy() end)
+local function rescueNow(character, hum)
+    if not character or not hum then return end
+
+    -- Уничтожаем муверы с stun-именем (BodyVelocity "StunVel", LinearVelocity "Ragdoll", ...)
+    local ok, desc = pcall(function() return character:GetDescendants() end)
+    if ok and desc then
+        for _, obj in ipairs(desc) do
+            if obj and obj.Parent and not OWN_MOVER_NAMES[obj.Name] then
+                local cls = obj.ClassName
+                if (cls == "BodyVelocity" or cls == "LinearVelocity"
+                    or cls == "BodyPosition" or cls == "AlignPosition"
+                    or cls == "VectorForce" or cls == "BodyForce") and hasStunKeyword(obj.Name) then
+                    pcall(function() obj:Destroy() end)
+                end
+            end
         end
     end
-end
-
-local function applyNoStun(character, allowPlatformStand, destroyMovers)
-    if not character then return end
-    local hum = character:FindFirstChildOfClass("Humanoid")
-    local hrp = character:FindFirstChild("HumanoidRootPart")
-    if not hum then return end
-    if destroyMovers == nil then destroyMovers = true end
-
-    if isLikelyInAction() then
-        if destroyMovers then destroyHostileMovers(hrp) end
-        return
-    end
 
     pcall(function()
-        for _, s in ipairs({
-            Enum.HumanoidStateType.Physics,
-            Enum.HumanoidStateType.Stunned,
-            Enum.HumanoidStateType.FallingDown,
-        }) do
-            if hum:GetStateEnabled(s) then hum:SetStateEnabled(s, false) end
-        end
-    end)
-
-    pcall(function()
-        for _, s in ipairs({
-            Enum.HumanoidStateType.Running,
-            Enum.HumanoidStateType.RunningNoPhysics,
-            Enum.HumanoidStateType.Jumping,
-            Enum.HumanoidStateType.Freefall,
-            Enum.HumanoidStateType.Landed,
-            Enum.HumanoidStateType.GettingUp,
-            Enum.HumanoidStateType.Climbing,
-            Enum.HumanoidStateType.Swimming,
-        }) do
-            if not hum:GetStateEnabled(s) then hum:SetStateEnabled(s, true) end
-        end
-    end)
-
-    pcall(function()
-        if not hum:GetAttribute("CannotBeHit") then hum:SetAttribute("CannotBeHit", true) end
-    end)
-
-    pcall(function()
-        if not walkSpeedOverrideEnabled and hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
-        if not jumpPowerOverrideEnabled and hum.JumpPower < 50 then hum.JumpPower = 50 end
-        if not jumpPowerOverrideEnabled and hum.JumpHeight < 7.2 then hum.JumpHeight = 7.2 end
-    end)
-
-    pcall(function()
-        if not allowPlatformStand and hum.PlatformStand then hum.PlatformStand = false end
+        if hum.PlatformStand then hum.PlatformStand = false end
         if hum.Sit then hum.Sit = false end
-    end)
-
-    pcall(function()
         local st = hum:GetState()
         if st == Enum.HumanoidStateType.Physics
            or st == Enum.HumanoidStateType.Stunned
            or st == Enum.HumanoidStateType.FallingDown
-           or st == Enum.HumanoidStateType.Seated
-           or st == Enum.HumanoidStateType.Climbing
-           or st == Enum.HumanoidStateType.Swimming then
+           or st == Enum.HumanoidStateType.Seated then
             hum:ChangeState(Enum.HumanoidStateType.GettingUp)
         end
     end)
-
     pcall(function()
-        if hrp and hrp.Anchored then hrp.Anchored = false end
-        for _, part in ipairs(character:GetChildren()) do
-            if part:IsA("BasePart") and part.Anchored then part.Anchored = false end
-        end
+        if hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
+        if hum.JumpPower < 50 then hum.JumpPower = 50 end
+        if hum.JumpHeight < 7.2 then hum.JumpHeight = 7.2 end
     end)
-
-    if destroyMovers then destroyHostileMovers(hrp) end
 end
 
-local function restoreNoStun(character)
+tryEscapeStun = function(character)
     if not character then return end
+    if not noStunAlwaysActive then return end
+
+    if flying or persistentAttachActive or macroPlaying or tpAttachActive then return end
+
+    local now = os.clock()
+    if now - lastRescueTime < RESCUE_COOLDOWN then return end
+
     local hum = character:FindFirstChildOfClass("Humanoid")
     if not hum then return end
-    pcall(function()
-        hum:SetStateEnabled(Enum.HumanoidStateType.Physics, true)
-        hum:SetStateEnabled(Enum.HumanoidStateType.Stunned, true)
-        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-        hum:SetAttribute("CannotBeHit", false)
-        if hum.PlatformStand then hum.PlatformStand = false end
-        if hum.Sit then hum.Sit = false end
-        if hum:GetState() == Enum.HumanoidStateType.Physics
-           or hum:GetState() == Enum.HumanoidStateType.Stunned then
-            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+
+    local recentInput = (now - lastInputTime) < STUN_INPUT_GRACE
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local speed = hrp and hrp.AssemblyLinearVelocity.Magnitude or 0
+
+    -- 1) Явные stun-флаги (BoolValue/атрибуты)
+    local hasStunFlag = false
+    local ok, desc = pcall(function() return character:GetDescendants() end)
+    if ok and desc then
+        for _, obj in ipairs(desc) do
+            if obj:IsA("BoolValue") and obj.Value and hasStunKeyword(obj.Name) then
+                pcall(function() obj.Value = false end)
+                hasStunFlag = true
+            end
         end
-    end)
+    end
+    local okA, attrs = pcall(function() return character:GetAttributes() end)
+    if okA and attrs then
+        for k, v in pairs(attrs) do
+            if v and hasStunKeyword(k) then
+                pcall(function() character:SetAttribute(k, false) end)
+                hasStunFlag = true
+            end
+        end
+    end
+    local okH, hAttrs = pcall(function() return hum:GetAttributes() end)
+    if okH and hAttrs then
+        for k, v in pairs(hAttrs) do
+            if v and hasStunKeyword(k) then
+                pcall(function() hum:SetAttribute(k, false) end)
+                hasStunFlag = true
+            end
+        end
+    end
+
+    if hasStunFlag and not recentInput then
+        lastRescueTime = now
+        rescueNow(character, hum)
+        return
+    end
+
+    -- 2) Без явного флага спасаем только если реально застряли
+    if recentInput then return end
+    if speed > STUN_VELOCITY_THRESH then return end
+
+    local st = hum:GetState()
+    local isBadState = (st == Enum.HumanoidStateType.Physics
+        or st == Enum.HumanoidStateType.Stunned
+        or st == Enum.HumanoidStateType.FallingDown)
+
+    local stuck =
+        (isBadState and (hum.WalkSpeed <= 0.5 or hum.PlatformStand))
+        or (hum.PlatformStand and hum.WalkSpeed <= 0.5)
+        or (hum.Sit and hum.WalkSpeed <= 0.5)
+
+    if stuck then
+        lastRescueTime = now
+        rescueNow(character, hum)
+    end
 end
 
 local function attachReactiveNoStun(character)
@@ -1361,132 +1345,32 @@ local function attachReactiveNoStun(character)
     reactiveNoStunAttached[character] = true
 
     local hum = character:FindFirstChildOfClass("Humanoid")
-    local hrp = character:FindFirstChild("HumanoidRootPart")
     if not hum then return end
-
-    hum:GetPropertyChangedSignal("PlatformStand"):Connect(function()
-        if noStunAlwaysActive and not flying and hum.PlatformStand then
-            if isLikelyInAction() then return end
-            hum.PlatformStand = false
-        end
-    end)
-
-    hum:GetPropertyChangedSignal("Sit"):Connect(function()
-        if noStunAlwaysActive and hum.Sit then
-            if isLikelyInAction() then return end
-            hum.Sit = false
-        end
-    end)
-
-    hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-        if noStunAlwaysActive and not flying and hum.WalkSpeed < 16 and not walkSpeedOverrideEnabled then
-            if isLikelyInAction() then return end
-            hum.WalkSpeed = 16
-        end
-    end)
-
-    hum:GetPropertyChangedSignal("JumpPower"):Connect(function()
-        if noStunAlwaysActive and hum.JumpPower < 50 and not jumpPowerOverrideEnabled then
-            if isLikelyInAction() then return end
-            hum.JumpPower = 50
-        end
-    end)
-    hum:GetPropertyChangedSignal("JumpHeight"):Connect(function()
-        if noStunAlwaysActive and hum.JumpHeight < 7.2 and not jumpPowerOverrideEnabled then
-            if isLikelyInAction() then return end
-            hum.JumpHeight = 7.2
-        end
-    end)
 
     hum.StateChanged:Connect(function(_, newState)
         if not noStunAlwaysActive then return end
-        if newState == Enum.HumanoidStateType.Physics
-           or newState == Enum.HumanoidStateType.Stunned
-           or newState == Enum.HumanoidStateType.FallingDown then
-            local inAction = isLikelyInAction()
-            if not flying and not inAction then
-                hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-            end
-        end
-    end)
-
-    if hrp then
-        hrp.ChildAdded:Connect(function(child)
-            if not noStunAlwaysActive then return end
-            if OWN_MOVER_NAMES[child.Name] then return end
-            local cls = child.ClassName
-            if HOSTILE_MOVER_CLASSES[cls] or cls == "BodyVelocity" or cls == "LinearVelocity" then
-                task.defer(function()
-                    if child and child.Parent and isHostileMover(child) then
-                        pcall(function() child:Destroy() end)
-                    end
-                end)
+        if newState ~= Enum.HumanoidStateType.Stunned then return end
+        task.defer(function()
+            if noStunAlwaysActive and hum.Parent then
+                lastRescueTime = 0
+                tryEscapeStun(character)
             end
         end)
-    end
-
-    local function clearStunFlags()
-        if not noStunAlwaysActive then return end
-        for _, obj in ipairs(character:GetDescendants()) do
-            if obj:IsA("BoolValue") then
-                local n = obj.Name:lower()
-                if string.find(n, "stun")
-                   or string.find(n, "ragdoll")
-                   or string.find(n, "frozen") then
-                    if obj.Value then obj.Value = false end
-                end
-            end
-        end
-        pcall(function()
-            for _, attr in ipairs(hum:GetAttributes()) do
-                local a = attr:lower()
-                if string.find(a, "stun") then
-                    if hum:GetAttribute(attr) then
-                        hum:SetAttribute(attr, false)
-                    end
-                end
-            end
-        end)
-    end
-
-    task.spawn(function()
-        while character.Parent do
-            task.wait(0.1)
-            if noStunAlwaysActive then clearStunFlags() end
-        end
     end)
 end
 
 setAntiStunAlways = function(state)
     noStunAlwaysActive = state
     local character = player.Character
-    local hum = character and character:FindFirstChildOfClass("Humanoid")
-    if state then
-        if character then
-            applyNoStun(character, flying, true)
-            attachReactiveNoStun(character)
-        end
-        if hum then
-            pcall(function()
-                local st = hum:GetState()
-                if st == Enum.HumanoidStateType.Physics
-                   or st == Enum.HumanoidStateType.Stunned
-                   or st == Enum.HumanoidStateType.FallingDown then
-                    hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-                end
-            end)
-        end
-    else
-        if hum and not (flying and NOSTUN_IN_FLIGHT) then
-            restoreNoStun(character)
-        end
+    if state and character then
+        attachReactiveNoStun(character)
     end
     if noStunToggle then noStunToggle.set(state) end
     updateGui()
 end
 
 --=====================================================================
--- FLIGHT
+-- FLIGHT — без PlatformStand
 --=====================================================================
 
 local function cleanupMovers()
@@ -1549,9 +1433,6 @@ local function enableFly()
 
     cleanupMovers()
     hrp.Anchored = false
-    -- Anti-Stun v1 needs PlatformStand here for flight
-    humanoid.PlatformStand = true
-    if NOSTUN_IN_FLIGHT then applyNoStun(character, true, true) end
     ensureMovers(hrp)
 
     flying = true
@@ -1565,19 +1446,40 @@ end
 
 local function disableFly()
     local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if character and humanoid and NOSTUN_IN_FLIGHT and not noStunAlwaysActive then
-        restoreNoStun(character)
-    end
+
     cleanupMovers()
     stopAllAnimations()
+
+    if hrp then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+
     flying = false
     boosting = false
     currentVelocity = Vector3.zero
     rubberbandTimer = 0
+    lastFlyEndTime = os.clock()
+
     local camera = workspace.CurrentCamera
     if camera and baseFov then camera.FieldOfView = baseFov end
-    if humanoid then pcall(function() humanoid.PlatformStand = false end) end
+
+    if humanoid then
+        pcall(function()
+            humanoid.PlatformStand = false
+            humanoid.AutoRotate = true
+            if humanoid.FloorMaterial ~= Enum.Material.Air then
+                humanoid:ChangeState(Enum.HumanoidStateType.Running)
+            else
+                humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+            end
+        end)
+    end
+
     updateGui()
 end
 
@@ -1586,7 +1488,10 @@ local function setFlying(state)
     if state then enableFly() else disableFly() end
 end
 
+--=====================================================================
 -- TP BEHIND
+--=====================================================================
+
 local function stopTpAttach()
     tpAttachActive = false
     tpAttachTarget = nil
@@ -1595,8 +1500,20 @@ local function stopTpAttach()
         tpAttachGyro = nil
     end
     local mChar = player.Character
+    local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
     local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
-    if hum and not lockOnEnabled then hum.AutoRotate = tpAttachSavedAutoRotate end
+    if mHRP then
+        pcall(function()
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if hum then
+        if not lockOnEnabled then
+            hum.AutoRotate = tpAttachSavedAutoRotate
+        end
+        pcall(function() hum.PlatformStand = false end)
+    end
     updateGui()
 end
 
@@ -1757,26 +1674,44 @@ local function teleportBehindAimedPlayer()
     updateGui()
 end
 
+--=====================================================================
 -- ATTACH
+--=====================================================================
+
 stopPersistentAttach = function(clearRemember)
     persistentAttachActive = false
     persistentAttachPhase = nil
     persistentAttachTarget = nil
     if clearRemember then persistentAttachRememberTarget = nil end
     pcall(function()
-        if bodyVelocity and bodyVelocity.Parent then bodyVelocity.Velocity = Vector3.zero end
+        if bodyVelocity and bodyVelocity.Parent then
+            bodyVelocity.Velocity = Vector3.zero
+        end
     end)
     if bodyVelocity and not bodyVelocity.Parent then bodyVelocity = nil end
     pcall(function()
-        if bodyGyro and bodyGyro.Parent then bodyGyro.CFrame = CFrame.new() end
+        if bodyGyro and bodyGyro.Parent then
+            bodyGyro.CFrame = CFrame.new()
+        end
     end)
     if bodyGyro and not bodyGyro.Parent then bodyGyro = nil end
 
     local mChar = player.Character
+    local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
     local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
-    if hum and not lockOnEnabled then
-        pcall(function() hum.AutoRotate = persistentAttachSavedAutoRotate end)
+    if mHRP then
+        pcall(function()
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+        end)
     end
+    if hum then
+        if not lockOnEnabled then
+            pcall(function() hum.AutoRotate = persistentAttachSavedAutoRotate end)
+        end
+        pcall(function() hum.PlatformStand = false end)
+    end
+    lastFlyEndTime = os.clock()
     updateGui()
     if refreshPlayerList then refreshPlayerList() end
 end
@@ -1807,7 +1742,10 @@ local function startPersistentAttach(targetPlayer)
     if refreshPlayerList then refreshPlayerList() end
 end
 
+--=====================================================================
 -- LOCK-ON
+--=====================================================================
+
 local function getValidTargetHRP(p)
     if not p or p == player then return nil end
     local char = p.Character
@@ -1973,7 +1911,10 @@ RunService:BindToRenderStep("ButuzHub_LockOnCamera", Enum.RenderPriority.Camera.
     cam.CFrame = CFrame.lookAt(camPos, camPos + lockOnLookVec, Vector3.new(0, 1, 0))
 end)
 
+--=====================================================================
 -- ESP
+--=====================================================================
+
 refreshESPEntries = function()
     for _, entry in pairs(espEntries) do
         if entry.hpBar and entry.hpBar.Parent then
@@ -2228,7 +2169,10 @@ setESP = function(state)
     updateGui()
 end
 
+--=====================================================================
 -- HITBOX
+--=====================================================================
+
 local function removeHitbox(targetPlayer)
     local entry = hitboxEntries[targetPlayer]
     if not entry then return end
@@ -2304,7 +2248,10 @@ local function updateAllHitboxTransparencies()
     end
 end
 
+--=====================================================================
 -- PLAYER LIST
+--=====================================================================
+
 refreshPlayerList = function()
     for _, row in pairs(playerListRows) do
         if row.frame then row.frame:Destroy() end
@@ -2398,7 +2345,10 @@ refreshPlayerList = function()
     end
 end
 
+--=====================================================================
 -- AUTO BLACK FLASH
+--=====================================================================
+
 local function pressKeyOnce(keyCode, holdTime)
     holdTime = holdTime or 0.03
     if keypress and keyrelease then
@@ -2449,7 +2399,10 @@ setAutoBlackFlash = function(state)
     updateGui()
 end
 
+--=====================================================================
 -- MACRO
+--=====================================================================
+
 local function setMacroStatus(text)
     macroStatusLabel.Text = text
 end
@@ -2498,7 +2451,14 @@ stopMacroPlayback = function()
     macroPlayIndex = 1
     macroKeyPlayIndex = 1
     local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
     local hum = character and character:FindFirstChildOfClass("Humanoid")
+    if hrp then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
     if hum then
         pcall(function() hum.PlatformStand = false end)
         if not lockOnEnabled then
@@ -2508,6 +2468,7 @@ stopMacroPlayback = function()
     if bodyVelocity and bodyVelocity.Parent then
         pcall(function() bodyVelocity.Velocity = Vector3.zero end)
     end
+    lastFlyEndTime = os.clock()
     setMacroStatus(string.format("Stopped (%d pos, %d keys)",
         #macroFrames, #macroKeyEvents))
     updateMacroButtons()
@@ -2549,7 +2510,10 @@ local function startMacroPlayback()
     updateMacroButtons()
 end
 
+--=====================================================================
 -- CONFIG
+--=====================================================================
+
 local function setConfigStatus(text, col)
     if configStatusLabel then
         configStatusLabel.Text = text
@@ -2581,14 +2545,6 @@ saveConfig = function(silent)
         lockOnKey = lockOnKey.Name,
         lockOnMaxDist = LOCK_ON_MAX_DIST,
         macroLoop = macroPlayLoop,
-        -- New COMBAT
-        walkSpeedOverride = walkSpeedOverrideEnabled,
-        walkSpeedValue = walkSpeedOverrideValue,
-        jumpPowerOverride = jumpPowerOverrideEnabled,
-        jumpPowerValue = jumpPowerOverrideValue,
-        infiniteJump = infiniteJumpEnabled,
-        autoAttack = autoAttackEnabled,
-        autoAttackInterval = autoAttackInterval,
     }
 
     local okEncode, encoded = pcall(function() return HttpService:JSONEncode(data) end)
@@ -2713,35 +2669,6 @@ loadConfig = function(silent)
         macroPlayLoop = data.macroLoop
         if macroLoopToggle then macroLoopToggle.set(macroPlayLoop) end
     end
-    -- New COMBAT
-    if type(data.walkSpeedOverride) == "boolean" then
-        walkSpeedOverrideEnabled = data.walkSpeedOverride
-        if walkSpeedToggle then walkSpeedToggle.set(walkSpeedOverrideEnabled) end
-    end
-    if type(data.walkSpeedValue) == "number" then
-        walkSpeedOverrideValue = math.clamp(math.floor(data.walkSpeedValue), 1, 200)
-        if walkSpeedSlider then walkSpeedSlider.set(walkSpeedOverrideValue) end
-    end
-    if type(data.jumpPowerOverride) == "boolean" then
-        jumpPowerOverrideEnabled = data.jumpPowerOverride
-        if jumpPowerToggle then jumpPowerToggle.set(jumpPowerOverrideEnabled) end
-    end
-    if type(data.jumpPowerValue) == "number" then
-        jumpPowerOverrideValue = math.clamp(math.floor(data.jumpPowerValue), 10, 400)
-        if jumpPowerSlider then jumpPowerSlider.set(jumpPowerOverrideValue) end
-    end
-    if type(data.infiniteJump) == "boolean" then
-        infiniteJumpEnabled = data.infiniteJump
-        if infiniteJumpToggle then infiniteJumpToggle.set(infiniteJumpEnabled) end
-    end
-    if type(data.autoAttack) == "boolean" then
-        autoAttackEnabled = data.autoAttack
-        if autoAttackToggle then autoAttackToggle.set(autoAttackEnabled) end
-    end
-    if type(data.autoAttackInterval) == "number" then
-        autoAttackInterval = math.clamp(data.autoAttackInterval, 0.05, 1.0)
-        if autoAttackSlider then autoAttackSlider.set(autoAttackInterval) end
-    end
 
     updateGui()
     setConfigStatus("Config loaded (" .. os.date("%H:%M:%S") .. ")", COL_SUCCESS)
@@ -2754,7 +2681,10 @@ end
 saveConfigBtn.MouseButton1Click:Connect(function() saveConfig(false) end)
 loadConfigBtn.MouseButton1Click:Connect(function() loadConfig(false) end)
 
+--=====================================================================
 -- WIRE CALLBACKS
+--=====================================================================
+
 flyToggle.onChange = function(v) setFlying(v) end
 speedSlider.onChange = function(v) baseSpeed = v end
 attachSpeedSlider.onChange = function(v) ATTACH_APPROACH_SPEED = v end
@@ -2826,22 +2756,20 @@ macroStopBtn.MouseButton1Click:Connect(function()
 end)
 macroLoopToggle.onChange = function(v) macroPlayLoop = v end
 
--- NEW COMBAT callbacks
-walkSpeedToggle.onChange = function(v) walkSpeedOverrideEnabled = v end
-walkSpeedSlider.onChange = function(v) walkSpeedOverrideValue = v end
-jumpPowerToggle.onChange = function(v) jumpPowerOverrideEnabled = v end
-jumpPowerSlider.onChange = function(v) jumpPowerOverrideValue = v end
-infiniteJumpToggle.onChange = function(v) infiniteJumpEnabled = v end
-autoAttackToggle.onChange = function(v) autoAttackEnabled = v end
-autoAttackSlider.onChange = function(v) autoAttackInterval = v end
-
+--=====================================================================
 -- INPUT
-UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
+--=====================================================================
 
-    if input.UserInputType == Enum.UserInputType.Keyboard then
-        lastActionKeyTime = os.clock()
+UserInputService.InputBegan:Connect(function(input, gp)
+    -- Обновляем lastInputTime на любом вводе (клавиши/клики) для Anti-Stun grace
+    if input.UserInputType == Enum.UserInputType.Keyboard
+       or input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.MouseButton2
+       or input.UserInputType == Enum.UserInputType.MouseButton3 then
+        lastInputTime = os.clock()
     end
+
+    if gp then return end
 
     if listeningForKey then
         if input.UserInputType == Enum.UserInputType.Keyboard then
@@ -2934,79 +2862,14 @@ UserInputService.InputEnded:Connect(function(input)
 end)
 
 --=====================================================================
--- ANTI-STUN (Stepped) — v1
+-- ANTI-STUN (Stepped) — tryEscapeStun сам решает, вмешиваться ли
 --=====================================================================
 
 RunService.Stepped:Connect(function()
-    if not (noStunAlwaysActive or (NOSTUN_IN_FLIGHT and flying)) then return end
+    if not noStunAlwaysActive then return end
     local character = player.Character
     if not character then return end
-
-    applyNoStun(character, flying or macroPlaying or persistentAttachActive, true)
-
-    if flying or macroPlaying then
-        local hum = character:FindFirstChildOfClass("Humanoid")
-        if hum and not hum.PlatformStand then hum.PlatformStand = true end
-    end
-
-    if not tpAttachActive and not persistentAttachActive and not macroPlaying and not lockOnEnabled then
-        local hum = character:FindFirstChildOfClass("Humanoid")
-        if hum and not hum.AutoRotate and not flying then hum.AutoRotate = true end
-    end
-end)
-
---=====================================================================
--- NEW COMBAT: Movement overrides + Infinite Jump + Auto Attack loop
---=====================================================================
-
--- Movement override + Infinite Jump
-RunService.Stepped:Connect(function()
-    local character = player.Character
-    if not character then return end
-    local hum = character:FindFirstChildOfClass("Humanoid")
-    if not hum then return end
-
-    -- WalkSpeed / JumpPower override (ground only)
-    if not flying and not persistentAttachActive and not macroPlaying and not tpAttachActive then
-        if walkSpeedOverrideEnabled and hum.WalkSpeed ~= walkSpeedOverrideValue then
-            pcall(function() hum.WalkSpeed = walkSpeedOverrideValue end)
-        end
-        if jumpPowerOverrideEnabled and hum.JumpPower ~= jumpPowerOverrideValue then
-            pcall(function() hum.JumpPower = jumpPowerOverrideValue end)
-        end
-    end
-
-    -- Infinite Jump
-    if infiniteJumpEnabled and UserInputService:IsKeyDown(Enum.KeyCode.Space) then
-        pcall(function()
-            hum.Jump = true
-        end)
-    end
-end)
-
--- Auto Attack (M1 spam)
-task.spawn(function()
-    while true do
-        local interval = math.max(0.05, autoAttackInterval)
-        task.wait(interval)
-        if autoAttackEnabled and not macroPlaying and not listeningForKey then
-            if mouse1press and mouse1release then
-                pcall(function()
-                    mouse1press()
-                    task.wait(0.03)
-                    mouse1release()
-                end)
-            else
-                local VIM = game:GetService("VirtualInputManager")
-                if VIM then
-                    pcall(function()
-                        VIM:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-                        VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0)
-                    end)
-                end
-            end
-        end
-    end
+    tryEscapeStun(character)
 end)
 
 --=====================================================================
@@ -3079,7 +2942,6 @@ RunService.RenderStepped:Connect(function(dt)
             local targetCF = CFrame.lookAt(targetPos, targetPos + look)
 
             hum.AutoRotate = false
-            hum.PlatformStand = true
             hrp.Anchored = false
 
             ensureMovers(hrp)
@@ -3091,9 +2953,6 @@ RunService.RenderStepped:Connect(function(dt)
                 bodyVelocity.Velocity = Vector3.zero
             end
             bodyGyro.CFrame = targetCF
-        else
-            hum.AutoRotate = false
-            hum.PlatformStand = true
         end
         return
     end
@@ -3110,10 +2969,7 @@ RunService.RenderStepped:Connect(function(dt)
         if not tHRP or not tHum or tHum.Health <= 0 then return end
 
         local attachCF = getFrontCFrame(tHRP)
-        if mHum then
-            mHum.AutoRotate = false
-            mHum.PlatformStand = true
-        end
+        if mHum then mHum.AutoRotate = false end
         mHRP.Anchored = false
 
         if persistentAttachPhase == "approaching" then
@@ -3174,7 +3030,6 @@ RunService.RenderStepped:Connect(function(dt)
     if not hrp or not hum then return end
 
     ensureMovers(hrp)
-    if not hum.PlatformStand then hum.PlatformStand = true end
     if hrp.Anchored then hrp.Anchored = false end
 
     local now = os.clock()
@@ -3234,7 +3089,10 @@ RunService.RenderStepped:Connect(function(dt)
     end
 end)
 
+--=====================================================================
 -- FOV LOOP
+--=====================================================================
+
 RunService.RenderStepped:Connect(function()
     if fovChangerEnabled and not flying then
         local cam = workspace.CurrentCamera
@@ -3244,7 +3102,10 @@ RunService.RenderStepped:Connect(function()
     end
 end)
 
+--=====================================================================
 -- PLAYER EVENTS
+--=====================================================================
+
 Players.PlayerAdded:Connect(function() refreshPlayerList() end)
 
 Players.PlayerRemoving:Connect(function(p)
@@ -3298,7 +3159,10 @@ task.spawn(function()
     end
 end)
 
+--=====================================================================
 -- CHARACTER RESPAWN
+--=====================================================================
+
 player.CharacterAdded:Connect(function()
     local rememberAttach = persistentAttachRememberTarget
     local wasAttached    = persistentAttachActive
@@ -3336,9 +3200,8 @@ player.CharacterAdded:Connect(function()
     task.spawn(function()
         task.wait(0.1)
         local char = player.Character
-        if char then
+        if char and noStunAlwaysActive then
             attachReactiveNoStun(char)
-            if noStunAlwaysActive then applyNoStun(char, false, false) end
         end
     end)
 
@@ -3364,14 +3227,17 @@ player.CharacterAdded:Connect(function()
     end
 end)
 
-if player.Character then
+if player.Character and noStunAlwaysActive then
     task.spawn(function()
         task.wait(0.1)
         if player.Character then attachReactiveNoStun(player.Character) end
     end)
 end
 
+--=====================================================================
 -- INIT
+--=====================================================================
+
 refreshPlayerList()
 updateGui()
 updateMacroButtons()
@@ -3387,4 +3253,4 @@ task.spawn(function()
     end)
 end)
 
-print("[ButuzHub] Готово: Anti-Stun v1 · WalkSpeed/JumpPower override · Infinite Jump · Auto Attack")
+print("[ButuzHub] Готово: Anti-Stun v3 (не трогает даши) · Fly без PlatformStand · Lock-On · Config")
