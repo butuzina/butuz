@@ -1,1 +1,2987 @@
 
+--=====================================================================
+-- ButuzHub — Fly + Lock-On (body) + Speed Hack + Noclip + Infinite Jump
+-- + ESP + Macro + Config + Cat BG
+--=====================================================================
+
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService       = game:GetService("RunService")
+local TweenService     = game:GetService("TweenService")
+local HttpService      = game:GetService("HttpService")
+local player = Players.LocalPlayer
+
+local CoreGui = nil
+pcall(function()
+    if gethui then CoreGui = gethui() else CoreGui = game:GetService("CoreGui") end
+end)
+
+--=====================================================================
+-- CONSTANTS
+--=====================================================================
+local C = {
+    DEFAULT_SPEED=60, BOOST_MULTIPLIER=1.8, MIN_SPEED=10, MAX_SPEED=500, SAFE_MAX_SPEED=500, SMOOTHING=8,
+    TOGGLE_KEY=Enum.KeyCode.E, BOOST_KEY=Enum.KeyCode.LeftShift, TP_BEHIND_KEY=Enum.KeyCode.T,
+    GUI_TOGGLE_KEY=Enum.KeyCode.F1, DEFAULT_LOCK_KEY=Enum.KeyCode.LeftAlt,
+    FOV_BOOST=95, FOV_LERP_SPEED=8,
+    TP_BEHIND_DISTANCE=3.5, TP_BEHIND_COOLDOWN=0.5, TP_ATTACH_DURATION=0.5, TP_CURSOR_RADIUS=80,
+    ATTACH_DISTANCE=1.2, ATTACH_APPROACH_SPEED=80, ATTACH_MIN_SPEED=10, ATTACH_MAX_SPEED=300, ATTACH_ARRIVE_DIST=1.5,
+    LOCK_ON_DIST_MIN=10, LOCK_ON_DIST_MAX=2000, LOCK_ON_MAX_DIST=400, LOCK_ON_CAM_SMOOTH=14,
+    AUTO_BF_KEY=Enum.KeyCode.Three, AUTO_BF_DELAY=0.37, AUTO_BF_IGNORE_WINDOW=0.15,
+    MACRO_RECORD_INTERVAL=1/20, CONFIG_FILE="butuzhub_config.json",
+    BG=Color3.fromRGB(18,18,24), PANEL=Color3.fromRGB(26,26,34), CARD=Color3.fromRGB(28,28,40),
+    CARD_BRD=Color3.fromRGB(70,70,95), ACCENT=Color3.fromRGB(0,195,255), ACCENT_D=Color3.fromRGB(0,140,200),
+    TEXT=Color3.fromRGB(250,250,255), TEXT_DIM=Color3.fromRGB(175,175,195),
+    SUCCESS=Color3.fromRGB(50,190,100), DANGER=Color3.fromRGB(225,75,75), WARNING=Color3.fromRGB(255,175,65),
+    CARD_TRANSP=0.25,
+    ESP_COLOR=Color3.fromRGB(0,200,255), ESP_SIZE=3, ESP_NAME_COLOR=Color3.fromRGB(180,230,255),
+    ESP_HIGHLIGHT=true, ESP_BOX_PARTS=true, ESP_PART_TRANSP=0.55, ESP_PART_PAD=0.06,
+    FOV_DEFAULT=70, FOV_MIN=50, FOV_MAX=120,
+    HB_MIN=5, HB_MAX=40, HB_DEF_SIZE=16, HB_DEF_TRANSP=0.8,
+    HB_COLOR=Color3.fromRGB(255,255,255), HB_RAYCAST=false, HB_TOUCH=true,
+    ANIM_HOVER="rbxassetid://616111295", ANIM_BOOST="rbxassetid://282574440", ANIM_FLY="rbxassetid://282574440",
+}
+
+--=====================================================================
+-- STATE
+--=====================================================================
+local S = {
+    flying=false, boosting=false, currentVelocity=Vector3.zero,
+    bodyVelocity=nil, bodyGyro=nil, currentAnimTrack=nil, animCache={},
+    baseFov=nil, rubberbandTimer=0, lastFlyPos=nil, lastFlyTime=0, lastFlyEndTime=0,
+    baseSpeed=C.DEFAULT_SPEED,
+    espEnabled=false, espEntries={}, espGuiFolder=nil, espAdornFolder=nil,
+    espHealthEnabled=true, espDistanceEnabled=true,
+    hitboxSize=C.HB_DEF_SIZE, hitboxTransparency=C.HB_DEF_TRANSP,
+    hitboxEnabledFor={}, hitboxEntries={},
+    lastTpTime=0, tpAttachActive=false, tpAttachTarget=nil,
+    tpAttachEndTime=0, tpAttachGyro=nil, tpAttachSavedAutoRotate=true,
+    persistentAttachActive=false, persistentAttachPhase=nil,
+    persistentAttachTarget=nil, persistentAttachSavedAutoRotate=true,
+    persistentAttachDist=C.ATTACH_DISTANCE, persistentAttachRememberTarget=nil,
+    autoBlackFlashActive=false, autoBfRunning=false, autoBfIgnoreUntil=0,
+    fovChangerEnabled=false, fovChangerValue=C.FOV_DEFAULT,
+    lockOnEnabled=false, lockOnTarget=nil, lockOnKey=C.DEFAULT_LOCK_KEY,
+    lockOnLookVec=nil, listeningForKey=false, listeningForKeyType=nil,
+    speedHackEnabled=false, speedHackValue=50,
+    infiniteJumpEnabled=false, noclipEnabled=false,
+    macroRecording=false, macroPlaying=false,
+    macroFrames={}, macroKeyEvents={}, macroActiveKeys={},
+    macroStartTime=0, macroPlayStart=0, macroPlayIndex=1, macroKeyPlayIndex=1,
+    macroPlayLoop=false, macroDuration=0, macroLastRecordTime=0,
+    uiTransparency=0, transparencyTargets={},
+    activeSlider=nil, dragging=false, dragStart=nil, startPos=nil,
+    tabs={}, activeTab=nil,
+    playerListRows={},
+}
+
+local F = {}
+
+print("[ButuzHub] Скрипт запущен")
+
+--=====================================================================
+-- GUI BASE
+--=====================================================================
+
+local playerGui = player:WaitForChild("PlayerGui")
+local oldGui = playerGui:FindFirstChild("ButuzHub_Gui")
+if oldGui then oldGui:Destroy() end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "ButuzHub_Gui"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local WINDOW_W, WINDOW_H = 520, 560
+
+local window = Instance.new("Frame")
+window.Name = "MainWindow"
+window.Size = UDim2.new(0, WINDOW_W, 0, WINDOW_H)
+window.Position = UDim2.new(0, 40, 0.5, -WINDOW_H/2)
+window.BackgroundColor3 = C.BG
+window.BackgroundTransparency = 1
+window.BorderSizePixel = 0
+window.ZIndex = 2
+window.ClipsDescendants = true
+window.Parent = screenGui
+Instance.new("UICorner", window).CornerRadius = UDim.new(0, 12)
+
+local shadow = Instance.new("ImageLabel")
+shadow.Name = "Shadow"
+shadow.AnchorPoint = Vector2.new(0.5, 0.5)
+shadow.Size = UDim2.new(1, 40, 1, 40)
+shadow.Position = UDim2.new(0.5, 0, 0.5, 4)
+shadow.BackgroundTransparency = 1
+shadow.Image = "rbxassetid://5028857472"
+shadow.ImageColor3 = Color3.fromRGB(0, 0, 0)
+shadow.ImageTransparency = 0.5
+shadow.ScaleType = Enum.ScaleType.Slice
+shadow.SliceCenter = Rect.new(49, 49, 450, 450)
+shadow.ZIndex = 0
+shadow.Parent = window
+
+local border = Instance.new("UIStroke")
+border.Color = C.ACCENT
+border.Thickness = 1.5
+border.Transparency = 0.35
+border.Parent = window
+
+--=====================================================================
+-- CAT BACKGROUND
+--=====================================================================
+
+local function applyCatBackground(frame, cornerRadius)
+    local GUI_BG_URL = "https://cdn.discordapp.com/attachments/1526704487757250721/1584547668279955597/515230A3-1BCD-4B10-8A07-998E0BC9921A.png?ex=6b2a6c83&is=6b291b03&hm=b1a999349b305f34da0c935a91b77138efcfd16900f0cd7faef93798d9976211&"
+    local GUI_BG_CACHE_FILE = "butuzhub_cat_bg.png"
+    local GUI_BG_IMAGE = "rbxassetid://0"
+
+    local hasFs = type(isfile) == "function"
+                  and type(writefile) == "function"
+                  and type(getcustomasset) == "function"
+    if hasFs then
+        if not isfile(GUI_BG_CACHE_FILE) then
+            local ok, data = pcall(function() return game:HttpGet(GUI_BG_URL) end)
+            if ok and type(data) == "string" and #data > 8 then
+                local isPng = data:sub(1, 8) == "\137PNG\r\n\26\n"
+                local isJpg = data:sub(1, 2) == "\255\216"
+                if isPng or isJpg then
+                    pcall(function() writefile(GUI_BG_CACHE_FILE, data) end)
+                end
+            end
+        end
+        if isfile(GUI_BG_CACHE_FILE) then
+            local ok, asset = pcall(function() return getcustomasset(GUI_BG_CACHE_FILE) end)
+            if ok and type(asset) == "string" and asset ~= "" then
+                GUI_BG_IMAGE = asset
+            end
+        end
+    end
+
+    if GUI_BG_IMAGE == "rbxassetid://0" then
+        window.BackgroundTransparency = 0
+        return
+    end
+
+    frame.ClipsDescendants = true
+    window.BackgroundTransparency = 1
+
+    local backing = Instance.new("Frame")
+    backing.Name = "CatBacking"
+    backing.Size = UDim2.new(1, 0, 1, 0)
+    backing.BackgroundColor3 = Color3.fromRGB(210, 215, 230)
+    backing.BackgroundTransparency = 0.25
+    backing.BorderSizePixel = 0
+    backing.ZIndex = 1
+    backing.Parent = frame
+    Instance.new("UICorner", backing).CornerRadius = UDim.new(0, cornerRadius)
+
+    local bg = Instance.new("ImageLabel")
+    bg.Name = "CatBackground"
+    bg.Size = UDim2.new(1, 0, 1, 0)
+    bg.BackgroundTransparency = 1
+    bg.BorderSizePixel = 0
+    bg.Image = GUI_BG_IMAGE
+    bg.ScaleType = Enum.ScaleType.Crop
+    bg.ImageTransparency = 0
+    bg.ZIndex = 2
+    bg.Parent = frame
+    Instance.new("UICorner", bg).CornerRadius = UDim.new(0, cornerRadius)
+
+    local overlay = Instance.new("Frame")
+    overlay.Name = "BgOverlay"
+    overlay.Size = UDim2.new(1, 0, 1, 0)
+    overlay.BackgroundColor3 = Color3.fromRGB(10, 10, 16)
+    overlay.BackgroundTransparency = 0.88
+    overlay.BorderSizePixel = 0
+    overlay.ZIndex = 3
+    overlay.Parent = frame
+    Instance.new("UICorner", overlay).CornerRadius = UDim.new(0, cornerRadius)
+end
+
+applyCatBackground(window, 12)
+
+--=====================================================================
+-- TITLE BAR
+--=====================================================================
+
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.Size = UDim2.new(1, 0, 0, 40)
+titleBar.BackgroundColor3 = C.PANEL
+titleBar.BackgroundTransparency = 0.55
+titleBar.BorderSizePixel = 0
+titleBar.ZIndex = 5
+titleBar.Parent = window
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 12)
+
+local titleBarBottom = Instance.new("Frame")
+titleBarBottom.Size = UDim2.new(1, 0, 0, 12)
+titleBarBottom.Position = UDim2.new(0, 0, 1, -12)
+titleBarBottom.BackgroundColor3 = C.PANEL
+titleBarBottom.BackgroundTransparency = 0.55
+titleBarBottom.BorderSizePixel = 0
+titleBarBottom.ZIndex = 5
+titleBarBottom.Parent = titleBar
+
+local titleLogo = Instance.new("TextLabel")
+titleLogo.Size = UDim2.new(0, 30, 1, 0)
+titleLogo.Position = UDim2.new(0, 12, 0, 0)
+titleLogo.BackgroundTransparency = 1
+titleLogo.Text = "⚡"
+titleLogo.TextColor3 = C.ACCENT
+titleLogo.TextStrokeTransparency = 0.4
+titleLogo.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+titleLogo.Font = Enum.Font.GothamBold
+titleLogo.TextSize = 18
+titleLogo.ZIndex = 6
+titleLogo.Parent = titleBar
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1, -120, 1, 0)
+titleText.Position = UDim2.new(0, 48, 0, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "BUTUZHUB"
+titleText.TextColor3 = C.ACCENT
+titleText.TextStrokeTransparency = 0.4
+titleText.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+titleText.Font = Enum.Font.GothamBold
+titleText.TextSize = 14
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.ZIndex = 6
+titleText.Parent = titleBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 28, 0, 28)
+closeBtn.Position = UDim2.new(1, -36, 0.5, -14)
+closeBtn.BackgroundColor3 = C.CARD
+closeBtn.BackgroundTransparency = C.CARD_TRANSP
+closeBtn.BorderSizePixel = 0
+closeBtn.Text = "×"
+closeBtn.TextColor3 = C.TEXT_DIM
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 18
+closeBtn.AutoButtonColor = false
+closeBtn.ZIndex = 6
+closeBtn.Parent = titleBar
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+local tabBar = Instance.new("Frame")
+tabBar.Name = "TabBar"
+tabBar.Size = UDim2.new(1, 0, 0, 40)
+tabBar.Position = UDim2.new(0, 0, 0, 40)
+tabBar.BackgroundColor3 = C.PANEL
+tabBar.BackgroundTransparency = 0.55
+tabBar.BorderSizePixel = 0
+tabBar.ZIndex = 5
+tabBar.Parent = window
+
+local tabContainer = Instance.new("Frame")
+tabContainer.Name = "TabContainer"
+tabContainer.Size = UDim2.new(1, 0, 1, -80)
+tabContainer.Position = UDim2.new(0, 0, 0, 80)
+tabContainer.BackgroundTransparency = 1
+tabContainer.BorderSizePixel = 0
+tabContainer.ZIndex = 5
+tabContainer.Parent = window
+Instance.new("UICorner", tabContainer).CornerRadius = UDim.new(0, 12)
+
+local function addTransp(obj)
+    if not obj then return end
+    table.insert(S.transparencyTargets, { obj = obj, base = obj.BackgroundTransparency })
+    obj.BackgroundTransparency = math.min(1, obj.BackgroundTransparency + S.uiTransparency)
+end
+
+local function applyUITransparency(v)
+    S.uiTransparency = v
+    for i = #S.transparencyTargets, 1, -1 do
+        local t = S.transparencyTargets[i]
+        if not t.obj or not t.obj.Parent then
+            table.remove(S.transparencyTargets, i)
+        else
+            t.obj.BackgroundTransparency = math.min(1, t.base + v)
+        end
+    end
+end
+
+closeBtn.MouseEnter:Connect(function()
+    closeBtn.BackgroundColor3 = C.DANGER
+    closeBtn.TextColor3 = C.TEXT
+end)
+closeBtn.MouseLeave:Connect(function()
+    closeBtn.BackgroundColor3 = C.CARD
+    closeBtn.TextColor3 = C.TEXT_DIM
+end)
+closeBtn.MouseButton1Click:Connect(function()
+    window.Visible = false
+end)
+
+titleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        S.dragging = true
+        S.dragStart = input.Position
+        S.startPos = window.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if S.dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+       or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - S.dragStart
+        window.Position = UDim2.new(
+            S.startPos.X.Scale, S.startPos.X.Offset + delta.X,
+            S.startPos.Y.Scale, S.startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        S.dragging = false
+    end
+end)
+
+--=====================================================================
+-- TABS
+--=====================================================================
+
+local function createTab(id, label)
+    local idx = 0
+    for _ in pairs(S.tabs) do idx = idx + 1 end
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 92, 0, 30)
+    btn.Position = UDim2.new(0, 12 + idx * 100, 0, 5)
+    btn.BackgroundColor3 = C.CARD
+    btn.BackgroundTransparency = C.CARD_TRANSP
+    btn.BorderSizePixel = 0
+    btn.Text = label
+    btn.TextColor3 = C.TEXT_DIM
+    btn.TextStrokeTransparency = 0.5
+    btn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.AutoButtonColor = false
+    btn.ZIndex = 6
+    btn.Parent = tabBar
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    addTransp(btn)
+
+    local content = Instance.new("ScrollingFrame")
+    content.Size = UDim2.new(1, -16, 1, -16)
+    content.Position = UDim2.new(0, 8, 0, 8)
+    content.BackgroundTransparency = 1
+    content.BorderSizePixel = 0
+    content.ScrollBarThickness = 4
+    content.ScrollBarImageColor3 = C.ACCENT
+    content.ScrollBarImageTransparency = 0.4
+    content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    content.CanvasSize = UDim2.new(0, 0, 0, 0)
+    content.Visible = false
+    content.ZIndex = 6
+    content.Parent = tabContainer
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 6)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = content
+
+    S.tabs[id] = { btn = btn, content = content }
+
+    btn.MouseButton1Click:Connect(function()
+        for k, v in pairs(S.tabs) do
+            local isActive = (k == id)
+            v.content.Visible = isActive
+            v.btn.BackgroundColor3 = isActive and C.ACCENT_D or C.CARD
+            v.btn.TextColor3 = isActive and C.TEXT or C.TEXT_DIM
+        end
+        S.activeTab = id
+    end)
+
+    return content
+end
+
+local moveTab    = createTab("move", "MOVE")
+local visualTab  = createTab("visual", "VISUAL")
+local combatTab  = createTab("combat", "COMBAT")
+local playersTab = createTab("players", "PLAYERS")
+local macroTab   = createTab("macro", "MACRO")
+
+S.tabs.move.content.Visible = true
+S.tabs.move.btn.BackgroundColor3 = C.ACCENT_D
+S.tabs.move.btn.TextColor3 = C.TEXT
+S.activeTab = "move"
+
+--=====================================================================
+-- WIDGETS
+--=====================================================================
+
+local function addHeader(tab, order, text)
+    local header = Instance.new("TextLabel")
+    header.Size = UDim2.new(1, -10, 0, 22)
+    header.LayoutOrder = order
+    header.BackgroundTransparency = 1
+    header.Text = text
+    header.TextColor3 = C.ACCENT
+    header.TextStrokeTransparency = 0.4
+    header.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    header.Font = Enum.Font.GothamBold
+    header.TextSize = 11
+    header.TextXAlignment = Enum.TextXAlignment.Left
+    header.ZIndex = 7
+    header.Parent = tab
+end
+
+local function makeToggle(parent, order, text, initial)
+    local toggle = { state = initial or false, onChange = nil }
+
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, -10, 0, 34)
+    container.LayoutOrder = order
+    container.BackgroundColor3 = C.CARD
+    container.BackgroundTransparency = C.CARD_TRANSP
+    container.BorderSizePixel = 0
+    container.ZIndex = 7
+    container.Parent = parent
+    Instance.new("UICorner", container).CornerRadius = UDim.new(0, 6)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = C.CARD_BRD
+    stroke.Thickness = 1
+    stroke.Transparency = 0.5
+    stroke.Parent = container
+
+    addTransp(container)
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -70, 1, 0)
+    label.Position = UDim2.new(0, 12, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = C.TEXT
+    label.TextStrokeTransparency = 0.5
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.Font = Enum.Font.GothamMedium
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.ZIndex = 8
+    label.Parent = container
+
+    local switch = Instance.new("Frame")
+    switch.Size = UDim2.new(0, 40, 0, 20)
+    switch.Position = UDim2.new(1, -50, 0.5, -10)
+    switch.BackgroundColor3 = Color3.fromRGB(75, 75, 95)
+    switch.BorderSizePixel = 0
+    switch.ZIndex = 8
+    switch.Parent = container
+    Instance.new("UICorner", switch).CornerRadius = UDim.new(1, 0)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 16, 0, 16)
+    knob.Position = UDim2.new(0, 2, 0.5, -8)
+    knob.BackgroundColor3 = Color3.fromRGB(230, 230, 245)
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 9
+    knob.Parent = switch
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local function render()
+        if toggle.state then
+            TweenService:Create(switch, TweenInfo.new(0.15), { BackgroundColor3 = C.ACCENT }):Play()
+            TweenService:Create(knob, TweenInfo.new(0.15), {
+                Position = UDim2.new(1, -18, 0.5, -8),
+                BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+            }):Play()
+        else
+            TweenService:Create(switch, TweenInfo.new(0.15), { BackgroundColor3 = Color3.fromRGB(75, 75, 95) }):Play()
+            TweenService:Create(knob, TweenInfo.new(0.15), {
+                Position = UDim2.new(0, 2, 0.5, -8),
+                BackgroundColor3 = Color3.fromRGB(230, 230, 245),
+            }):Play()
+        end
+    end
+    render()
+
+    local click = Instance.new("TextButton")
+    click.Size = UDim2.new(1, 0, 1, 0)
+    click.BackgroundTransparency = 1
+    click.Text = ""
+    click.ZIndex = 10
+    click.Parent = container
+    click.MouseButton1Click:Connect(function()
+        toggle.state = not toggle.state
+        render()
+        if toggle.onChange then toggle.onChange(toggle.state) end
+    end)
+
+    function toggle.set(v)
+        if toggle.state == v then return end
+        toggle.state = v
+        render()
+    end
+    function toggle.get() return toggle.state end
+    return toggle
+end
+
+local function makeSlider(parent, order, opts)
+    local slider = { onChange = nil, value = opts.value }
+    local min, max = opts.min, opts.max
+    local formatFn = opts.format or function(v) return tostring(v) end
+
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, -10, 0, 44)
+    container.LayoutOrder = order
+    container.BackgroundColor3 = C.CARD
+    container.BackgroundTransparency = C.CARD_TRANSP
+    container.BorderSizePixel = 0
+    container.ZIndex = 7
+    container.Parent = parent
+    Instance.new("UICorner", container).CornerRadius = UDim.new(0, 6)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = C.CARD_BRD
+    stroke.Thickness = 1
+    stroke.Transparency = 0.5
+    stroke.Parent = container
+
+    addTransp(container)
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -20, 0, 16)
+    label.Position = UDim2.new(0, 12, 0, 5)
+    label.BackgroundTransparency = 1
+    label.Text = formatFn(opts.value)
+    label.TextColor3 = C.TEXT
+    label.TextStrokeTransparency = 0.5
+    label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    label.Font = Enum.Font.GothamMedium
+    label.TextSize = 11
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.ZIndex = 8
+    label.Parent = container
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, -20, 0, 14)
+    bar.Position = UDim2.new(0, 10, 0, 24)
+    bar.BackgroundColor3 = Color3.fromRGB(65, 65, 85)
+    bar.BorderSizePixel = 0
+    bar.ZIndex = 8
+    bar.Parent = container
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 7)
+
+    local ratio = (opts.value - min) / (max - min)
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(ratio, 0, 1, 0)
+    fill.BackgroundColor3 = opts.barColor or C.ACCENT
+    fill.BorderSizePixel = 0
+    fill.ZIndex = 9
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 7)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 14, 0, 14)
+    knob.Position = UDim2.new(ratio, -7, 0.5, -7)
+    knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 10
+    knob.Parent = bar
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local hitbox = Instance.new("TextButton")
+    hitbox.Size = UDim2.new(1, 0, 1, 0)
+    hitbox.BackgroundTransparency = 1
+    hitbox.Text = ""
+    hitbox.ZIndex = 11
+    hitbox.Parent = bar
+
+    local function update(input)
+        local rel = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+        local raw = min + rel * (max - min)
+        local v
+        if opts.snapStep then
+            v = math.floor(raw / opts.snapStep + 0.5) * opts.snapStep
+        else
+            v = math.floor(raw)
+        end
+        v = math.clamp(v, min, max)
+        slider.value = v
+        local actualRel = (v - min) / (max - min)
+        fill.Size = UDim2.new(actualRel, 0, 1, 0)
+        knob.Position = UDim2.new(actualRel, -7, 0.5, -7)
+        label.Text = formatFn(v)
+        if slider.onChange then slider.onChange(v) end
+    end
+
+    hitbox.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+           or input.UserInputType == Enum.UserInputType.Touch then
+            S.activeSlider = update
+            update(input)
+        end
+    end)
+
+    function slider.set(v)
+        v = math.clamp(v, min, max)
+        slider.value = v
+        local actualRel = (v - min) / (max - min)
+        fill.Size = UDim2.new(actualRel, 0, 1, 0)
+        knob.Position = UDim2.new(actualRel, -7, 0.5, -7)
+        label.Text = formatFn(v)
+    end
+
+    return slider
+end
+
+UserInputService.InputChanged:Connect(function(input)
+    if S.activeSlider and (input.UserInputType == Enum.UserInputType.MouseMovement
+       or input.UserInputType == Enum.UserInputType.Touch) then
+        S.activeSlider(input)
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+       or input.UserInputType == Enum.UserInputType.Touch then
+        S.activeSlider = nil
+    end
+end)
+
+local function makeButton(parent, order, text, color, height)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -10, 0, height or 30)
+    btn.LayoutOrder = order
+    btn.BackgroundColor3 = color or C.CARD
+    btn.BackgroundTransparency = C.CARD_TRANSP
+    btn.BorderSizePixel = 0
+    btn.Text = text
+    btn.TextColor3 = C.TEXT
+    btn.TextStrokeTransparency = 0.5
+    btn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.AutoButtonColor = false
+    btn.ZIndex = 7
+    btn.Parent = parent
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = C.CARD_BRD
+    stroke.Thickness = 1
+    stroke.Transparency = 0.5
+    stroke.Parent = btn
+
+    addTransp(btn)
+
+    local baseColor = color or C.CARD
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.1), {
+            BackgroundColor3 = baseColor:Lerp(Color3.new(1,1,1), 0.15)
+        }):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.1), {
+            BackgroundColor3 = baseColor
+        }):Play()
+    end)
+
+    return btn
+end
+
+--=====================================================================
+-- TAB: MOVE
+--=====================================================================
+
+local moveCounter = 0
+local function moveOrder() moveCounter = moveCounter + 1; return moveCounter end
+
+addHeader(moveTab, moveOrder(), "FLIGHT")
+local flyToggle = makeToggle(moveTab, moveOrder(), "Fly  [E]", false)
+local speedSlider = makeSlider(moveTab, moveOrder(), {
+    value = S.baseSpeed, min = C.MIN_SPEED, max = C.MAX_SPEED,
+    barColor = C.ACCENT,
+    format = function(v) return "Speed: " .. v end,
+})
+
+addHeader(moveTab, moveOrder(), "TELEPORT")
+local tpBehindBtn = makeButton(moveTab, moveOrder(), "TP Behind  [T]  — по курсору", C.ACCENT_D, 32)
+
+addHeader(moveTab, moveOrder(), "ATTACH")
+local attachSpeedSlider = makeSlider(moveTab, moveOrder(), {
+    value = C.ATTACH_APPROACH_SPEED, min = C.ATTACH_MIN_SPEED, max = C.ATTACH_MAX_SPEED,
+    barColor = C.WARNING,
+    format = function(v) return "Approach Speed: " .. v end,
+})
+local attachDistSlider = makeSlider(moveTab, moveOrder(), {
+    value = S.persistentAttachDist, min = 0, max = 5,
+    barColor = C.WARNING, snapStep = 0.1,
+    format = function(v) return string.format("Distance: %.1f", v) end,
+})
+local detachBtn = makeButton(moveTab, moveOrder(), "Detach  —  Stop Attach", C.DANGER, 30)
+
+local hint = Instance.new("TextLabel")
+hint.Size = UDim2.new(1, -10, 0, 44)
+hint.LayoutOrder = moveOrder()
+hint.BackgroundTransparency = 1
+hint.Text = "E — fly | Shift — boost | T — TP Behind\nF6/F7/F8 — macro | F1 — GUI | Lock-On — LeftAlt"
+hint.TextColor3 = C.TEXT_DIM
+hint.TextStrokeTransparency = 0.5
+hint.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+hint.Font = Enum.Font.Gotham
+hint.TextSize = 10
+hint.TextWrapped = true
+hint.TextXAlignment = Enum.TextXAlignment.Left
+hint.TextYAlignment = Enum.TextYAlignment.Top
+hint.ZIndex = 7
+hint.Parent = moveTab
+
+--=====================================================================
+-- TAB: VISUAL
+--=====================================================================
+
+local visCounter = 0
+local function visOrder() visCounter = visCounter + 1; return visCounter end
+
+addHeader(visualTab, visOrder(), "ESP")
+local espToggle = makeToggle(visualTab, visOrder(), "Enable ESP (Blue Boxes)", false)
+local healthToggle = makeToggle(visualTab, visOrder(), "Health Bar", true)
+local distanceToggle = makeToggle(visualTab, visOrder(), "Distance", true)
+
+addHeader(visualTab, visOrder(), "CAMERA")
+local fovToggle = makeToggle(visualTab, visOrder(), "FOV Changer", false)
+local fovSlider = makeSlider(visualTab, visOrder(), {
+    value = S.fovChangerValue, min = C.FOV_MIN, max = C.FOV_MAX,
+    barColor = C.ACCENT,
+    format = function(v) return "FOV: " .. v end,
+})
+
+addHeader(visualTab, visOrder(), "GUI")
+local uiTranspSlider = makeSlider(visualTab, visOrder(), {
+    value = 0, min = 0, max = 1,
+    barColor = Color3.fromRGB(140, 100, 255),
+    snapStep = 0.01,
+    format = function(v) return string.format("UI Transparency: %.2f", v) end,
+})
+uiTranspSlider.onChange = function(v) applyUITransparency(v) end
+
+addHeader(visualTab, visOrder(), "CONFIG")
+local saveConfigBtn = makeButton(visualTab, visOrder(), "💾 Save Config", C.SUCCESS, 30)
+local loadConfigBtn = makeButton(visualTab, visOrder(), "📂 Load Config", C.ACCENT_D, 30)
+local configStatusLabel = Instance.new("TextLabel")
+configStatusLabel.Size = UDim2.new(1, -10, 0, 22)
+configStatusLabel.LayoutOrder = visOrder()
+configStatusLabel.BackgroundColor3 = C.CARD
+configStatusLabel.BackgroundTransparency = C.CARD_TRANSP
+configStatusLabel.BorderSizePixel = 0
+configStatusLabel.Text = "Config: ready"
+configStatusLabel.TextColor3 = C.TEXT_DIM
+configStatusLabel.TextStrokeTransparency = 0.5
+configStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+configStatusLabel.Font = Enum.Font.Gotham
+configStatusLabel.TextSize = 11
+configStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+configStatusLabel.ZIndex = 7
+configStatusLabel.Parent = visualTab
+Instance.new("UICorner", configStatusLabel).CornerRadius = UDim.new(0, 6)
+addTransp(configStatusLabel)
+local configStatusPad = Instance.new("UIPadding")
+configStatusPad.PaddingLeft = UDim.new(0, 12)
+configStatusPad.Parent = configStatusLabel
+
+--=====================================================================
+-- TAB: COMBAT
+--=====================================================================
+
+local cbCounter = 0
+local function cbOrder() cbCounter = cbCounter + 1; return cbCounter end
+
+addHeader(combatTab, cbOrder(), "LOCK-ON")
+local lockOnToggle = makeToggle(combatTab, cbOrder(), "Lock-On", false)
+
+local lockOnKeyBtn = makeButton(combatTab, cbOrder(), "Lock-On Key: LeftAlt", C.CARD, 28)
+lockOnKeyBtn.MouseButton1Click:Connect(function()
+    S.listeningForKey = true
+    S.listeningForKeyType = "lockon"
+    lockOnKeyBtn.Text = "Press any key... (Esc — cancel)"
+    lockOnKeyBtn.BackgroundColor3 = C.WARNING
+end)
+
+local lockOnDistSlider = makeSlider(combatTab, cbOrder(), {
+    value = C.LOCK_ON_MAX_DIST, min = C.LOCK_ON_DIST_MIN, max = C.LOCK_ON_DIST_MAX,
+    barColor = C.WARNING,
+    format = function(v) return "Lock-On Range: " .. v end,
+})
+lockOnDistSlider.onChange = function(v)
+    C.LOCK_ON_MAX_DIST = math.clamp(math.floor(v), C.LOCK_ON_DIST_MIN, C.LOCK_ON_DIST_MAX)
+    if S.lockOnEnabled and S.lockOnTarget then
+        local char = S.lockOnTarget.Character
+        local tHRP = char and char:FindFirstChild("HumanoidRootPart")
+        local cam = workspace.CurrentCamera
+        if tHRP and cam then
+            local dist = (tHRP.Position - cam.CFrame.Position).Magnitude
+            if dist > C.LOCK_ON_MAX_DIST * 1.2 then
+                S.lockOnTarget = nil
+            end
+        end
+    end
+    F.updateLockOnUI()
+end
+
+local lockOnStatusLabel = Instance.new("TextLabel")
+lockOnStatusLabel.Size = UDim2.new(1, -10, 0, 22)
+lockOnStatusLabel.LayoutOrder = cbOrder()
+lockOnStatusLabel.BackgroundColor3 = C.CARD
+lockOnStatusLabel.BackgroundTransparency = C.CARD_TRANSP
+lockOnStatusLabel.BorderSizePixel = 0
+lockOnStatusLabel.Text = "Lock-On: off"
+lockOnStatusLabel.TextColor3 = C.TEXT
+lockOnStatusLabel.TextStrokeTransparency = 0.5
+lockOnStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+lockOnStatusLabel.Font = Enum.Font.Gotham
+lockOnStatusLabel.TextSize = 11
+lockOnStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+lockOnStatusLabel.ZIndex = 7
+lockOnStatusLabel.Parent = combatTab
+Instance.new("UICorner", lockOnStatusLabel).CornerRadius = UDim.new(0, 6)
+addTransp(lockOnStatusLabel)
+local lockOnStatusPad = Instance.new("UIPadding")
+lockOnStatusPad.PaddingLeft = UDim.new(0, 12)
+lockOnStatusPad.Parent = lockOnStatusLabel
+
+addHeader(combatTab, cbOrder(), "AUTO BLACK FLASH")
+local autoBfToggle = makeToggle(combatTab, cbOrder(), "Auto BF  [3]", false)
+
+addHeader(combatTab, cbOrder(), "HITBOX EXPANDER")
+local hitboxSizeSlider = makeSlider(combatTab, cbOrder(), {
+    value = S.hitboxSize, min = C.HB_MIN, max = C.HB_MAX,
+    barColor = Color3.fromRGB(180, 60, 180),
+    format = function(v) return "Size: " .. v end,
+})
+local hitboxTranspSlider = makeSlider(combatTab, cbOrder(), {
+    value = S.hitboxTransparency, min = 0, max = 1,
+    barColor = Color3.fromRGB(80, 190, 200), snapStep = 0.01,
+    format = function(v) return string.format("Transparency: %.2f", v) end,
+})
+
+local hbBtnRow = Instance.new("Frame")
+hbBtnRow.Size = UDim2.new(1, -10, 0, 28)
+hbBtnRow.LayoutOrder = cbOrder()
+hbBtnRow.BackgroundTransparency = 1
+hbBtnRow.Parent = combatTab
+
+local allOnBtn = Instance.new("TextButton")
+allOnBtn.Size = UDim2.new(0.48, 0, 1, 0)
+allOnBtn.Position = UDim2.new(0, 0, 0, 0)
+allOnBtn.BackgroundColor3 = C.SUCCESS
+allOnBtn.BackgroundTransparency = C.CARD_TRANSP
+allOnBtn.BorderSizePixel = 0
+allOnBtn.Text = "ALL ON"
+allOnBtn.TextColor3 = C.TEXT
+allOnBtn.TextStrokeTransparency = 0.5
+allOnBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+allOnBtn.Font = Enum.Font.GothamBold
+allOnBtn.TextSize = 11
+allOnBtn.ZIndex = 7
+allOnBtn.Parent = hbBtnRow
+Instance.new("UICorner", allOnBtn).CornerRadius = UDim.new(0, 6)
+addTransp(allOnBtn)
+
+local allOffBtn = Instance.new("TextButton")
+allOffBtn.Size = UDim2.new(0.48, 0, 1, 0)
+allOffBtn.Position = UDim2.new(0.52, 0, 0, 0)
+allOffBtn.BackgroundColor3 = C.DANGER
+allOffBtn.BackgroundTransparency = C.CARD_TRANSP
+allOffBtn.BorderSizePixel = 0
+allOffBtn.Text = "ALL OFF"
+allOffBtn.TextColor3 = C.TEXT
+allOffBtn.TextStrokeTransparency = 0.5
+allOffBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+allOffBtn.Font = Enum.Font.GothamBold
+allOffBtn.TextSize = 11
+allOffBtn.ZIndex = 7
+allOffBtn.Parent = hbBtnRow
+Instance.new("UICorner", allOffBtn).CornerRadius = UDim.new(0, 6)
+addTransp(allOffBtn)
+
+addHeader(combatTab, cbOrder(), "SPEED HACK")
+local speedHackToggle = makeToggle(combatTab, cbOrder(), "Speed Hack", false)
+local speedHackSlider = makeSlider(combatTab, cbOrder(), {
+    value = S.speedHackValue, min = 16, max = 500,
+    barColor = C.SUCCESS,
+    format = function(v) return "WalkSpeed: " .. v end,
+})
+
+addHeader(combatTab, cbOrder(), "MOVEMENT")
+local infiniteJumpToggle = makeToggle(combatTab, cbOrder(), "Infinite Jump", false)
+
+addHeader(combatTab, cbOrder(), "NO CLIP")
+local noclipToggle = makeToggle(combatTab, cbOrder(), "No Clip (walk through walls)", false)
+
+--=====================================================================
+-- TAB: PLAYERS
+--=====================================================================
+
+local playersHeader = Instance.new("TextLabel")
+playersHeader.Size = UDim2.new(1, -10, 0, 20)
+playersHeader.LayoutOrder = 1
+playersHeader.BackgroundTransparency = 1
+playersHeader.Text = "Players — HITBOX / ATTACH per player"
+playersHeader.TextColor3 = C.TEXT_DIM
+playersHeader.TextStrokeTransparency = 0.5
+playersHeader.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+playersHeader.Font = Enum.Font.Gotham
+playersHeader.TextSize = 10
+playersHeader.TextXAlignment = Enum.TextXAlignment.Left
+playersHeader.ZIndex = 7
+playersHeader.Parent = playersTab
+
+--=====================================================================
+-- TAB: MACRO
+--=====================================================================
+
+local macCounter = 0
+local function macOrder() macCounter = macCounter + 1; return macCounter end
+
+addHeader(macroTab, macOrder(), "RECORDING")
+local macRecRow = Instance.new("Frame")
+macRecRow.Size = UDim2.new(1, -10, 0, 34)
+macRecRow.LayoutOrder = macOrder()
+macRecRow.BackgroundTransparency = 1
+macRecRow.Parent = macroTab
+
+local macroRecBtn = Instance.new("TextButton")
+macroRecBtn.Size = UDim2.new(0.48, 0, 1, 0)
+macroRecBtn.Position = UDim2.new(0, 0, 0, 0)
+macroRecBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+macroRecBtn.BackgroundTransparency = C.CARD_TRANSP
+macroRecBtn.BorderSizePixel = 0
+macroRecBtn.Text = "● REC (F6)"
+macroRecBtn.TextColor3 = C.TEXT
+macroRecBtn.TextStrokeTransparency = 0.5
+macroRecBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+macroRecBtn.Font = Enum.Font.GothamBold
+macroRecBtn.TextSize = 11
+macroRecBtn.ZIndex = 7
+macroRecBtn.Parent = macRecRow
+Instance.new("UICorner", macroRecBtn).CornerRadius = UDim.new(0, 6)
+addTransp(macroRecBtn)
+
+local macroPlayBtn = Instance.new("TextButton")
+macroPlayBtn.Size = UDim2.new(0.48, 0, 1, 0)
+macroPlayBtn.Position = UDim2.new(0.52, 0, 0, 0)
+macroPlayBtn.BackgroundColor3 = Color3.fromRGB(45, 130, 65)
+macroPlayBtn.BackgroundTransparency = C.CARD_TRANSP
+macroPlayBtn.BorderSizePixel = 0
+macroPlayBtn.Text = "▶ PLAY (F7)"
+macroPlayBtn.TextColor3 = C.TEXT
+macroPlayBtn.TextStrokeTransparency = 0.5
+macroPlayBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+macroPlayBtn.Font = Enum.Font.GothamBold
+macroPlayBtn.TextSize = 11
+macroPlayBtn.ZIndex = 7
+macroPlayBtn.Parent = macRecRow
+Instance.new("UICorner", macroPlayBtn).CornerRadius = UDim.new(0, 6)
+addTransp(macroPlayBtn)
+
+local macroStopBtn = makeButton(macroTab, macOrder(), "■ STOP  (F8)", Color3.fromRGB(145, 65, 65), 30)
+local macroLoopToggle = makeToggle(macroTab, macOrder(), "Loop Playback", false)
+
+addHeader(macroTab, macOrder(), "STATUS")
+local macroStatusLabel = Instance.new("TextLabel")
+macroStatusLabel.Size = UDim2.new(1, -10, 0, 22)
+macroStatusLabel.LayoutOrder = macOrder()
+macroStatusLabel.BackgroundColor3 = C.CARD
+macroStatusLabel.BackgroundTransparency = C.CARD_TRANSP
+macroStatusLabel.BorderSizePixel = 0
+macroStatusLabel.Text = "Macro: empty"
+macroStatusLabel.TextColor3 = C.TEXT
+macroStatusLabel.TextStrokeTransparency = 0.5
+macroStatusLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+macroStatusLabel.Font = Enum.Font.Gotham
+macroStatusLabel.TextSize = 11
+macroStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+macroStatusLabel.ZIndex = 7
+macroStatusLabel.Parent = macroTab
+Instance.new("UICorner", macroStatusLabel).CornerRadius = UDim.new(0, 6)
+addTransp(macroStatusLabel)
+local macroStatusPad = Instance.new("UIPadding")
+macroStatusPad.PaddingLeft = UDim.new(0, 12)
+macroStatusPad.Parent = macroStatusLabel
+
+local macroInfo = Instance.new("TextLabel")
+macroInfo.Size = UDim2.new(1, -10, 0, 130)
+macroInfo.LayoutOrder = macOrder()
+macroInfo.BackgroundTransparency = 1
+macroInfo.Text = "• F6 — запись (CFrame + все клавиши)\n• F7 — воспроизведение\n• F8 — остановить\n• LOOP — повтор по кругу\n\nЗаписывается позиция/поворот HRP\nи ВСЕ нажатия клавиш (скиллы 1-4,\nатаки, способности и т.д.)."
+macroInfo.TextColor3 = C.TEXT_DIM
+macroInfo.TextStrokeTransparency = 0.5
+macroInfo.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+macroInfo.Font = Enum.Font.Gotham
+macroInfo.TextSize = 10
+macroInfo.TextWrapped = true
+macroInfo.TextXAlignment = Enum.TextXAlignment.Left
+macroInfo.TextYAlignment = Enum.TextYAlignment.Top
+macroInfo.ZIndex = 7
+macroInfo.Parent = macroTab
+
+--=====================================================================
+-- ANIMATIONS
+--=====================================================================
+
+local function getAnimator()
+    local character = player.Character
+    if not character then return nil end
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return nil end
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = humanoid
+    end
+    return animator
+end
+
+local function getTrack(id)
+    if S.animCache[id] then return S.animCache[id] end
+    local animator = getAnimator()
+    if not animator then return nil end
+    local anim = Instance.new("Animation")
+    anim.AnimationId = id
+    local ok, track = pcall(function() return animator:LoadAnimation(anim) end)
+    if not ok or not track then return nil end
+    track.Looped = true
+    track.Priority = Enum.AnimationPriority.Action4
+    S.animCache[id] = track
+    return track
+end
+
+local function playAnim(id)
+    if S.currentAnimTrack and S.currentAnimTrack.Animation
+       and S.currentAnimTrack.Animation.AnimationId == id then
+        if not S.currentAnimTrack.IsPlaying then S.currentAnimTrack:Play() end
+        return
+    end
+    if S.currentAnimTrack then S.currentAnimTrack:Stop() end
+    local track = getTrack(id)
+    if track then
+        track:Play()
+        S.currentAnimTrack = track
+    end
+end
+
+local function stopAllAnimations()
+    if S.currentAnimTrack then
+        S.currentAnimTrack:Stop()
+        S.currentAnimTrack = nil
+    end
+end
+
+--=====================================================================
+-- FLIGHT
+--=====================================================================
+
+local function cleanupMovers()
+    if S.bodyVelocity then S.bodyVelocity:Destroy() S.bodyVelocity = nil end
+    if S.bodyGyro then S.bodyGyro:Destroy() S.bodyGyro = nil end
+    local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        local oldBV = hrp:FindFirstChild("ButuzHub_FlyVelocity")
+        if oldBV then pcall(function() oldBV:Destroy() end) end
+        local oldBG = hrp:FindFirstChild("ButuzHub_FlyGyro")
+        if oldBG then pcall(function() oldBG:Destroy() end) end
+    end
+end
+
+local function ensureMovers(hrp)
+    if not S.bodyVelocity or not S.bodyVelocity.Parent then
+        S.bodyVelocity = Instance.new("BodyVelocity")
+        S.bodyVelocity.Name = "ButuzHub_FlyVelocity"
+        S.bodyVelocity.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+        S.bodyVelocity.Velocity = Vector3.zero
+        S.bodyVelocity.Parent = hrp
+    end
+    if not S.bodyGyro or not S.bodyGyro.Parent then
+        S.bodyGyro = Instance.new("BodyGyro")
+        S.bodyGyro.Name = "ButuzHub_FlyGyro"
+        S.bodyGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+        S.bodyGyro.P = 10000
+        S.bodyGyro.D = 500
+        S.bodyGyro.CFrame = hrp.CFrame
+        S.bodyGyro.Parent = hrp
+    end
+end
+
+local function updateGui()
+    flyToggle.set(S.flying)
+    espToggle.set(S.espEnabled)
+    autoBfToggle.set(S.autoBlackFlashActive)
+    speedHackToggle.set(S.speedHackEnabled)
+    infiniteJumpToggle.set(S.infiniteJumpEnabled)
+    noclipToggle.set(S.noclipEnabled)
+    detachBtn.BackgroundColor3 = S.persistentAttachActive and C.DANGER or C.CARD
+    tpBehindBtn.BackgroundColor3 = S.tpAttachActive and C.WARNING or C.ACCENT_D
+    F.updateLockOnUI()
+    F.updateLockOnKeyUI()
+end
+
+local function enableFly()
+    if S.persistentAttachActive or S.macroPlaying then return end
+    local character = player.Character
+    if not character then return end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not hrp or not humanoid then return end
+
+    local camera = workspace.CurrentCamera
+    if camera then S.baseFov = camera.FieldOfView end
+
+    cleanupMovers()
+    hrp.Anchored = false
+    ensureMovers(hrp)
+
+    S.flying = true
+    S.currentVelocity = Vector3.zero
+    S.rubberbandTimer = 0
+    S.lastFlyPos = hrp.Position
+    S.lastFlyTime = os.clock()
+    playAnim(C.ANIM_HOVER)
+    updateGui()
+end
+
+-- FIX: не сбрасываем PlatformStand / AutoRotate / state при выходе из полёта.
+-- Это позволяет сохранять grab-state (когда игрок схвачен скиллом).
+local function disableFly()
+    local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+    cleanupMovers()
+    stopAllAnimations()
+
+    if hrp then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+
+    S.flying = false
+    S.boosting = false
+    S.currentVelocity = Vector3.zero
+    S.rubberbandTimer = 0
+    S.lastFlyEndTime = os.clock()
+
+    local camera = workspace.CurrentCamera
+    if camera and S.baseFov then camera.FieldOfView = S.baseFov end
+
+    updateGui()
+end
+
+local function setFlying(state)
+    if S.flying == state then return end
+    if state then enableFly() else disableFly() end
+end
+
+--=====================================================================
+-- TP BEHIND
+--=====================================================================
+
+local function stopTpAttach()
+    S.tpAttachActive = false
+    S.tpAttachTarget = nil
+    if S.tpAttachGyro then
+        pcall(function() S.tpAttachGyro:Destroy() end)
+        S.tpAttachGyro = nil
+    end
+    local mChar = player.Character
+    local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
+    local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+    if mHRP then
+        pcall(function()
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if hum then
+        if not S.lockOnEnabled then
+            hum.AutoRotate = S.tpAttachSavedAutoRotate
+        end
+    end
+    updateGui()
+end
+
+local function getBehindCFrame(targetHRP)
+    local look = targetHRP.CFrame.LookVector
+    local flatLook = Vector3.new(look.X, 0, look.Z)
+    if flatLook.Magnitude < 0.05 then flatLook = Vector3.new(0, 0, -1)
+    else flatLook = flatLook.Unit end
+    local behindPos = targetHRP.Position - flatLook * C.TP_BEHIND_DISTANCE
+    return CFrame.lookAt(behindPos, behindPos + flatLook)
+end
+
+local function getFrontCFrame(targetHRP)
+    local look = targetHRP.CFrame.LookVector
+    local flatLook = Vector3.new(look.X, 0, look.Z)
+    if flatLook.Magnitude < 0.05 then flatLook = Vector3.new(0, 0, -1)
+    else flatLook = flatLook.Unit end
+    local frontPos = targetHRP.Position + flatLook * S.persistentAttachDist
+    return CFrame.lookAt(frontPos, frontPos + flatLook)
+end
+
+local function getPlayerUnderCursor(maxDistance)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local camPos = cam.CFrame.Position
+
+    local okMouse, mouse = pcall(function() return player:GetMouse() end)
+    if okMouse and mouse and mouse.Target then
+        local model = mouse.Target:FindFirstAncestorOfClass("Model")
+        if model then
+            local p = Players:GetPlayerFromCharacter(model)
+            if p and p ~= player then
+                local char = p.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if not maxDistance or not hrp or (hrp.Position - camPos).Magnitude <= maxDistance then
+                    return p
+                end
+            end
+        end
+    end
+
+    local okLoc, mousePos = pcall(function() return UserInputService:GetMouseLocation() end)
+    if not okLoc or not mousePos then return nil end
+
+    local guiInset = Vector2.new(0, 0)
+    pcall(function()
+        local gs = game:GetService("GuiService")
+        guiInset = gs:GetGuiInset()
+    end)
+    local vpPos = mousePos - guiInset
+
+    local okRay, ray = pcall(function()
+        return cam:ViewportPointToRay(vpPos.X, vpPos.Y)
+    end)
+    if okRay and ray then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local filter = {}
+        if player.Character then table.insert(filter, player.Character) end
+        params.FilterDescendantsInstances = filter
+        params.IgnoreWater = true
+
+        local okHit, result = pcall(function()
+            return workspace:Raycast(ray.Origin, ray.Direction * 500, params)
+        end)
+        if okHit and result and result.Instance then
+            local inst = result.Instance
+            local model = inst:FindFirstAncestorOfClass("Model")
+            while model do
+                local p = Players:GetPlayerFromCharacter(model)
+                if p and p ~= player then
+                    local char = p.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    if not maxDistance or not hrp or (hrp.Position - camPos).Magnitude <= maxDistance then
+                        return p
+                    end
+                    break
+                end
+                model = model.Parent and model.Parent:FindFirstAncestorOfClass("Model") or nil
+            end
+        end
+    end
+
+    local bestPlayer = nil
+    local bestDist = C.TP_CURSOR_RADIUS
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local char = p.Character
+            if char then
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                if hrp and (not hum or hum.Health > 0) then
+                    if not maxDistance or (hrp.Position - camPos).Magnitude <= maxDistance then
+                        local okW, screenPos, onScreen = pcall(function()
+                            return cam:WorldToViewportPoint(hrp.Position)
+                        end)
+                        if okW and onScreen and screenPos then
+                            local d = (Vector2.new(screenPos.X, screenPos.Y) - vpPos).Magnitude
+                            if d < bestDist then
+                                bestDist = d
+                                bestPlayer = p
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPlayer
+end
+
+local function teleportBehindAimedPlayer()
+    if S.macroPlaying then return end
+    local now = os.clock()
+    if now - S.lastTpTime < C.TP_BEHIND_COOLDOWN then return end
+
+    local target = getPlayerUnderCursor(nil)
+    if not target then return end
+
+    local myChar = player.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+    local targetChar = target.Character
+    local targetHRP = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+    if not myHRP or not targetHRP or not myHum then return end
+
+    if S.persistentAttachActive then F.stopPersistentAttach(true) end
+
+    S.lastTpTime = now
+    S.tpAttachActive = true
+    S.tpAttachTarget = target
+    S.tpAttachEndTime = now + C.TP_ATTACH_DURATION
+    S.tpAttachSavedAutoRotate = myHum.AutoRotate
+    myHum.AutoRotate = false
+
+    local cf = getBehindCFrame(targetHRP)
+    myHRP.CFrame = cf
+    myHRP.AssemblyLinearVelocity = Vector3.zero
+    myHRP.AssemblyAngularVelocity = Vector3.zero
+
+    if S.bodyVelocity then S.bodyVelocity.Velocity = Vector3.zero end
+    if S.bodyGyro then S.bodyGyro.CFrame = cf end
+    S.currentVelocity = Vector3.zero
+    S.lastFlyPos = myHRP.Position
+    S.lastFlyTime = os.clock()
+    S.rubberbandTimer = 0
+
+    if S.tpAttachGyro then pcall(function() S.tpAttachGyro:Destroy() end) end
+    S.tpAttachGyro = Instance.new("BodyGyro")
+    S.tpAttachGyro.Name = "ButuzHub_TpAttachGyro"
+    S.tpAttachGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+    S.tpAttachGyro.P = 100000
+    S.tpAttachGyro.D = 1000
+    S.tpAttachGyro.CFrame = cf
+    S.tpAttachGyro.Parent = myHRP
+
+    updateGui()
+end
+
+--=====================================================================
+-- ATTACH
+--=====================================================================
+
+F.stopPersistentAttach = function(clearRemember)
+    S.persistentAttachActive = false
+    S.persistentAttachPhase = nil
+    S.persistentAttachTarget = nil
+    if clearRemember then S.persistentAttachRememberTarget = nil end
+    pcall(function()
+        if S.bodyVelocity and S.bodyVelocity.Parent then
+            S.bodyVelocity.Velocity = Vector3.zero
+        end
+    end)
+    if S.bodyVelocity and not S.bodyVelocity.Parent then S.bodyVelocity = nil end
+    pcall(function()
+        if S.bodyGyro and S.bodyGyro.Parent then
+            S.bodyGyro.CFrame = CFrame.new()
+        end
+    end)
+    if S.bodyGyro and not S.bodyGyro.Parent then S.bodyGyro = nil end
+
+    local mChar = player.Character
+    local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
+    local hum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+    if mHRP then
+        pcall(function()
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if hum then
+        if not S.lockOnEnabled then
+            pcall(function() hum.AutoRotate = S.persistentAttachSavedAutoRotate end)
+        end
+    end
+    S.lastFlyEndTime = os.clock()
+    updateGui()
+    F.refreshPlayerList()
+end
+
+local function startPersistentAttach(targetPlayer)
+    if not targetPlayer or targetPlayer == player then return end
+    if S.macroPlaying then return end
+    local tChar = targetPlayer.Character
+    local tHRP = tChar and tChar:FindFirstChild("HumanoidRootPart")
+    if not tHRP then return end
+
+    if S.tpAttachActive then stopTpAttach() end
+    if S.flying then disableFly() end
+
+    S.persistentAttachActive = true
+    S.persistentAttachPhase = "approaching"
+    S.persistentAttachTarget = targetPlayer
+    S.persistentAttachRememberTarget = targetPlayer
+
+    local mChar = player.Character
+    local mHum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+    if mHum then
+        S.persistentAttachSavedAutoRotate = mHum.AutoRotate
+        mHum.AutoRotate = false
+    end
+
+    updateGui()
+    F.refreshPlayerList()
+end
+
+--=====================================================================
+-- LOCK-ON
+--=====================================================================
+
+local function getValidTargetHRP(p)
+    if not p or p == player then return nil end
+    local char = p.Character
+    if not char then return nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp then return nil end
+    if hum and hum.Health <= 0 then return nil end
+    return hrp
+end
+
+-- FIX: aim на тело (Head -> UpperTorso -> Torso -> HRP)
+local function getAimPart(p)
+    if not p or p == player then return nil end
+    local char = p.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and hum.Health <= 0 then return nil end
+
+    local head = char:FindFirstChild("Head")
+    if head and head:IsA("BasePart") and head.Transparency < 1 then
+        return head
+    end
+    local upper = char:FindFirstChild("UpperTorso")
+    if upper and upper:IsA("BasePart") and upper.Transparency < 1 then
+        return upper
+    end
+    local torso = char:FindFirstChild("Torso")
+    if torso and torso:IsA("BasePart") and torso.Transparency < 1 then
+        return torso
+    end
+    return char:FindFirstChild("HumanoidRootPart")
+end
+
+F.getLockOnTarget = function()
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local camPos = cam.CFrame.Position
+
+    if S.lockOnTarget then
+        local aim = getAimPart(S.lockOnTarget)
+        if aim then
+            local dist = (aim.Position - camPos).Magnitude
+            if dist <= C.LOCK_ON_MAX_DIST * 1.15 then
+                return S.lockOnTarget
+            end
+        end
+    end
+
+    local cursorTarget = getPlayerUnderCursor(C.LOCK_ON_MAX_DIST)
+    if cursorTarget and getValidTargetHRP(cursorTarget) then
+        return cursorTarget
+    end
+
+    local best, bestScore = nil, math.huge
+    local camLook = cam.CFrame.LookVector
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local hrp = getValidTargetHRP(p)
+            if hrp then
+                local aim = getAimPart(p) or hrp
+                local dist = (aim.Position - camPos).Magnitude
+                if dist <= C.LOCK_ON_MAX_DIST then
+                    local dir = (aim.Position - camPos)
+                    if dir.Magnitude > 0.01 then dir = dir.Unit end
+                    local dot = dir:Dot(camLook)
+                    if dot > 0.05 then
+                        local score = dist * (2 - dot)
+                        local _, onScreen = cam:WorldToViewportPoint(aim.Position)
+                        if onScreen then score = score * 0.5 end
+                        if score < bestScore then
+                            bestScore = score
+                            best = p
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+F.updateLockOnKeyUI = function()
+    if S.listeningForKey then return end
+    if lockOnKeyBtn then
+        lockOnKeyBtn.Text = "Lock-On Key: " .. S.lockOnKey.Name
+        lockOnKeyBtn.BackgroundColor3 = C.CARD
+    end
+end
+
+F.updateLockOnUI = function()
+    lockOnToggle.set(S.lockOnEnabled)
+    if S.lockOnEnabled and S.lockOnTarget then
+        local aim = getAimPart(S.lockOnTarget)
+        local cam = workspace.CurrentCamera
+        local distTxt = ""
+        if aim and cam then
+            distTxt = string.format(" (%.0fm)", (aim.Position - cam.CFrame.Position).Magnitude)
+        end
+        lockOnStatusLabel.Text = "Lock-On: " .. S.lockOnTarget.Name .. distTxt
+        lockOnStatusLabel.TextColor3 = C.SUCCESS
+    elseif S.lockOnEnabled then
+        lockOnStatusLabel.Text = "Lock-On: searching... (range " .. C.LOCK_ON_MAX_DIST .. ")"
+        lockOnStatusLabel.TextColor3 = C.WARNING
+    else
+        lockOnStatusLabel.Text = "Lock-On: off"
+        lockOnStatusLabel.TextColor3 = C.TEXT
+    end
+    F.updateLockOnKeyUI()
+end
+
+F.stopLockOn = function()
+    S.lockOnEnabled = false
+    S.lockOnTarget = nil
+    S.lockOnLookVec = nil
+    F.updateLockOnUI()
+end
+
+local function startLockOn(target)
+    if not target then return end
+    if S.macroPlaying then return end
+    S.lockOnTarget = target
+    S.lockOnEnabled = true
+    local cam = workspace.CurrentCamera
+    if cam then S.lockOnLookVec = cam.CFrame.LookVector end
+    F.updateLockOnUI()
+end
+
+F.toggleLockOn = function()
+    if S.lockOnEnabled then
+        F.stopLockOn()
+    else
+        local target = F.getLockOnTarget()
+        if target then
+            startLockOn(target)
+        else
+            S.lockOnEnabled = true
+            S.lockOnTarget = nil
+            local cam = workspace.CurrentCamera
+            if cam then S.lockOnLookVec = cam.CFrame.LookVector end
+            F.updateLockOnUI()
+        end
+    end
+end
+
+RunService:BindToRenderStep("ButuzHub_LockOnCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    if not S.lockOnEnabled then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+
+    local target = S.lockOnTarget
+    local tHRP = getValidTargetHRP(target)
+    if not tHRP then
+        local newTarget = F.getLockOnTarget()
+        if newTarget then
+            target = newTarget
+            S.lockOnTarget = newTarget
+            tHRP = getValidTargetHRP(target)
+        else
+            F.stopLockOn()
+            return
+        end
+    end
+    if not tHRP then return end
+
+    -- FIX: aim на реальную часть тела (Head / Torso), а не на HRP + 1.2
+    local camPos = cam.CFrame.Position
+    local aimPart = getAimPart(target) or tHRP
+    local targetPos = aimPart.Position
+    local rawDir = targetPos - camPos
+    if rawDir.Magnitude < 0.01 then return end
+
+    local flat = Vector3.new(rawDir.X, 0, rawDir.Z)
+    local horiz = flat.Magnitude
+    local yClamped = math.clamp(rawDir.Y, -horiz * 2.5, horiz * 2.5)
+    local dir = Vector3.new(rawDir.X, yClamped, rawDir.Z)
+    if dir.Magnitude > 0.001 then dir = dir.Unit else dir = rawDir.Unit end
+
+    if not S.lockOnLookVec or S.lockOnLookVec.Magnitude < 0.001 then
+        S.lockOnLookVec = cam.CFrame.LookVector
+    end
+    local alpha = 1 - math.exp(-C.LOCK_ON_CAM_SMOOTH * dt)
+    S.lockOnLookVec = S.lockOnLookVec:Lerp(dir, alpha)
+    if S.lockOnLookVec.Magnitude > 0.001 then S.lockOnLookVec = S.lockOnLookVec.Unit end
+
+    cam.CFrame = CFrame.lookAt(camPos, camPos + S.lockOnLookVec, Vector3.new(0, 1, 0))
+end)
+
+--=====================================================================
+-- ESP
+--=====================================================================
+
+F.refreshESPEntries = function()
+    for _, entry in pairs(S.espEntries) do
+        if entry.hpBar and entry.hpBar.Parent then
+            entry.hpBar.Visible = S.espHealthEnabled
+        end
+        if entry.distLbl and entry.distLbl.Parent then
+            entry.distLbl.Visible = S.espDistanceEnabled
+        end
+    end
+end
+
+local function isBodyPartToOutline(part)
+    if not part or not part:IsA("BasePart") then return false end
+    if part.Name == "HumanoidRootPart" then return false end
+    if part.Name == "JJS_HitboxBox" then return false end
+    if part.Transparency >= 0.99 then return false end
+    return true
+end
+
+local function ensureContainers()
+    if not S.espGuiFolder or not S.espGuiFolder.Parent then
+        S.espGuiFolder = Instance.new("Folder")
+        S.espGuiFolder.Name = "ButuzHub_ESP_GuiFolder"
+        local ok = pcall(function()
+            if CoreGui then S.espGuiFolder.Parent = CoreGui else error("no coregui") end
+        end)
+        if not ok then S.espGuiFolder.Parent = playerGui end
+    end
+    if not S.espAdornFolder or not S.espAdornFolder.Parent then
+        S.espAdornFolder = Instance.new("Folder")
+        S.espAdornFolder.Name = "ButuzHub_ESP_AdornFolder"
+        S.espAdornFolder.Parent = workspace
+    end
+end
+
+local function removeESP(targetPlayer)
+    local e = S.espEntries[targetPlayer]
+    if not e then return end
+    if e.highlight then pcall(function() e.highlight:Destroy() end) end
+    if e.bb then pcall(function() e.bb:Destroy() end) end
+    if e.adorns then
+        for _, adorn in pairs(e.adorns) do
+            if adorn then pcall(function() adorn:Destroy() end) end
+        end
+    end
+    S.espEntries[targetPlayer] = nil
+end
+
+local function createESP(targetPlayer)
+    if targetPlayer == player then return end
+    local character = targetPlayer.Character
+    if not character then return end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    ensureContainers()
+    local existing = S.espEntries[targetPlayer]
+    if existing and existing.char == character and existing.bb and existing.bb.Parent then return end
+    removeESP(targetPlayer)
+
+    local entry = { char = character, hrp = hrp, highlight = nil, bb = nil, adorns = {} }
+
+    if C.ESP_HIGHLIGHT then
+        local ok, h = pcall(function()
+            local hh = Instance.new("Highlight")
+            hh.Name = "ButuzHub_ESP_Highlight"
+            hh.FillTransparency = 1
+            hh.FillColor = C.ESP_COLOR
+            hh.OutlineColor = C.ESP_COLOR
+            hh.OutlineSize = C.ESP_SIZE
+            hh.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hh.Enabled = true
+            hh.Adornee = character
+            hh.Parent = S.espAdornFolder
+            return hh
+        end)
+        if ok and h then entry.highlight = h end
+    end
+
+    if C.ESP_BOX_PARTS then
+        for _, part in ipairs(character:GetDescendants()) do
+            if isBodyPartToOutline(part) then
+                local okA, adorn = pcall(function()
+                    local a = Instance.new("BoxHandleAdornment")
+                    a.Name = "ButuzHub_ESP_Part"
+                    a.Adornee = part
+                    a.AlwaysOnTop = true
+                    a.Color3 = C.ESP_COLOR
+                    a.Transparency = C.ESP_PART_TRANSP
+                    a.Size = part.Size + Vector3.new(C.ESP_PART_PAD, C.ESP_PART_PAD, C.ESP_PART_PAD)
+                    a.ZIndex = 5
+                    a.Parent = S.espAdornFolder
+                    return a
+                end)
+                if okA and adorn then entry.adorns[part] = adorn end
+            end
+        end
+    end
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "ButuzHub_ESP_Name"
+    bb.Size = UDim2.new(0, 160, 0, 64)
+    bb.StudsOffset = Vector3.new(0, 4.6, 0)
+    bb.AlwaysOnTop = true
+    bb.Parent = S.espGuiFolder
+    bb.Adornee = hrp
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.Position = UDim2.new(0, 0, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = targetPlayer.Name
+    lbl.TextColor3 = C.ESP_NAME_COLOR
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 14
+    lbl.TextStrokeTransparency = 0.2
+    lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    lbl.Parent = bb
+    entry.bb = bb
+
+    local hpBg = Instance.new("Frame")
+    hpBg.Size = UDim2.new(1, -8, 0, 5)
+    hpBg.Position = UDim2.new(0, 4, 0, 22)
+    hpBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    hpBg.BackgroundTransparency = 0.3
+    hpBg.BorderSizePixel = 0
+    hpBg.Visible = S.espHealthEnabled
+    hpBg.ZIndex = 10
+    hpBg.Parent = bb
+
+    local hpFill = Instance.new("Frame")
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
+    hpFill.BorderSizePixel = 0
+    hpFill.ZIndex = 11
+    hpFill.Parent = hpBg
+
+    local distLbl = Instance.new("TextLabel")
+    distLbl.Size = UDim2.new(1, 0, 0, 14)
+    distLbl.Position = UDim2.new(0, 0, 0, 29)
+    distLbl.BackgroundTransparency = 1
+    distLbl.TextColor3 = Color3.fromRGB(255, 255, 200)
+    distLbl.Font = Enum.Font.Gotham
+    distLbl.TextSize = 11
+    distLbl.TextStrokeTransparency = 0.4
+    distLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    distLbl.Visible = S.espDistanceEnabled
+    distLbl.ZIndex = 12
+    distLbl.Parent = bb
+
+    entry.hpBar = hpBg
+    entry.hpFill = hpFill
+    entry.distLbl = distLbl
+
+    S.espEntries[targetPlayer] = entry
+    F.syncESP(targetPlayer)
+end
+
+F.syncESP = function(targetPlayer)
+    local entry = S.espEntries[targetPlayer]
+    if not entry then return end
+    local character = targetPlayer.Character
+    if not character or character ~= entry.char then removeESP(targetPlayer) return end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then removeESP(targetPlayer) return end
+
+    if C.ESP_BOX_PARTS then
+        local currentParts = {}
+        for _, part in ipairs(character:GetDescendants()) do
+            if isBodyPartToOutline(part) then
+                currentParts[part] = true
+                local adorn = entry.adorns[part]
+                if not adorn or not adorn.Parent then
+                    local okA, a = pcall(function()
+                        local aa = Instance.new("BoxHandleAdornment")
+                        aa.Name = "ButuzHub_ESP_Part"
+                        aa.Adornee = part
+                        aa.AlwaysOnTop = true
+                        aa.Color3 = C.ESP_COLOR
+                        aa.Transparency = C.ESP_PART_TRANSP
+                        aa.Size = part.Size + Vector3.new(C.ESP_PART_PAD, C.ESP_PART_PAD, C.ESP_PART_PAD)
+                        aa.ZIndex = 5
+                        aa.Parent = S.espAdornFolder
+                        return aa
+                    end)
+                    if okA and a then entry.adorns[part] = a end
+                else
+                    if adorn.Adornee ~= part then adorn.Adornee = part end
+                    local desiredSize = part.Size + Vector3.new(C.ESP_PART_PAD, C.ESP_PART_PAD, C.ESP_PART_PAD)
+                    if adorn.Size ~= desiredSize then adorn.Size = desiredSize end
+                    if adorn.Transparency ~= C.ESP_PART_TRANSP then adorn.Transparency = C.ESP_PART_TRANSP end
+                    if adorn.Color3 ~= C.ESP_COLOR then adorn.Color3 = C.ESP_COLOR end
+                end
+            end
+        end
+        for part, adorn in pairs(entry.adorns) do
+            if not currentParts[part] or not part.Parent then
+                if adorn then pcall(function() adorn:Destroy() end) end
+                entry.adorns[part] = nil
+            end
+        end
+    end
+
+    if entry.highlight and entry.highlight.Parent then
+        if entry.highlight.Adornee ~= character then entry.highlight.Adornee = character end
+        if entry.highlight.Enabled ~= true then entry.highlight.Enabled = true end
+    end
+    if entry.bb and entry.bb.Parent then
+        if entry.bb.Adornee ~= hrp then entry.bb.Adornee = hrp end
+    end
+
+    local hum = character:FindFirstChildOfClass("Humanoid")
+    local ratio = 1
+    if hum then ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1) end
+
+    local hpCol
+    if ratio > 0.6 then hpCol = Color3.fromRGB(0, 255, 100)
+    elseif ratio > 0.3 then hpCol = Color3.fromRGB(255, 200, 0)
+    else hpCol = Color3.fromRGB(255, 60, 60) end
+
+    if entry.hpBar and entry.hpBar.Parent then
+        entry.hpBar.Visible = S.espHealthEnabled
+        if S.espHealthEnabled and entry.hpFill then
+            entry.hpFill.Size = UDim2.new(ratio, 0, 1, 0)
+            entry.hpFill.BackgroundColor3 = hpCol
+        end
+    end
+
+    if entry.distLbl and entry.distLbl.Parent then
+        entry.distLbl.Visible = S.espDistanceEnabled
+        if S.espDistanceEnabled then
+            local cam = workspace.CurrentCamera
+            if cam then
+                local dist = (cam.CFrame.Position - hrp.Position).Magnitude
+                entry.distLbl.Text = string.format("%.0fm", dist)
+            end
+        end
+    end
+end
+
+F.setESP = function(state)
+    if S.espEnabled == state then return end
+    S.espEnabled = state
+    if state then
+        ensureContainers()
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= player then createESP(p) end
+        end
+    else
+        for p, _ in pairs(S.espEntries) do removeESP(p) end
+    end
+    espToggle.set(state)
+    updateGui()
+end
+
+--=====================================================================
+-- HITBOX
+--=====================================================================
+
+local function removeHitbox(targetPlayer)
+    local entry = S.hitboxEntries[targetPlayer]
+    if not entry then return end
+    if entry.weld then pcall(function() entry.weld:Destroy() end) end
+    if entry.box then pcall(function() entry.box:Destroy() end) end
+    S.hitboxEntries[targetPlayer] = nil
+end
+
+local function createHitbox(targetPlayer)
+    if targetPlayer == player then return end
+    local character = targetPlayer.Character
+    if not character then return end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local existing = S.hitboxEntries[targetPlayer]
+    if existing and existing.char == character and existing.box and existing.box.Parent then
+        existing.box.Size = Vector3.new(S.hitboxSize, S.hitboxSize, S.hitboxSize)
+        existing.box.Transparency = S.hitboxTransparency
+        return
+    end
+
+    removeHitbox(targetPlayer)
+
+    local box = Instance.new("Part")
+    box.Name = "JJS_HitboxBox"
+    box.Size = Vector3.new(S.hitboxSize, S.hitboxSize, S.hitboxSize)
+    box.Color = C.HB_COLOR
+    box.Material = Enum.Material.SmoothPlastic
+    box.Transparency = S.hitboxTransparency
+    box.CanCollide = false
+    box.Massless = true
+    box.Anchored = false
+    box.CastShadow = false
+    box.CanQuery = C.HB_RAYCAST
+    box.CanTouch = C.HB_TOUCH
+    box.CFrame = hrp.CFrame
+    box.Parent = character
+
+    local weld = Instance.new("WeldConstraint")
+    weld.Part0 = hrp
+    weld.Part1 = box
+    weld.Parent = box
+
+    S.hitboxEntries[targetPlayer] = { char = character, hrp = hrp, box = box, weld = weld }
+end
+
+local function setHitboxFor(targetPlayer, state)
+    if targetPlayer == player then return end
+    if S.hitboxEnabledFor[targetPlayer] == state then return end
+    S.hitboxEnabledFor[targetPlayer] = state
+    if state then createHitbox(targetPlayer) else removeHitbox(targetPlayer) end
+    F.refreshPlayerList()
+end
+
+local function updateAllHitboxSizes()
+    for _, entry in pairs(S.hitboxEntries) do
+        if entry.box and entry.box.Parent then
+            entry.box.Size = Vector3.new(S.hitboxSize, S.hitboxSize, S.hitboxSize)
+        end
+    end
+end
+
+local function updateAllHitboxTransparencies()
+    for _, entry in pairs(S.hitboxEntries) do
+        if entry.box and entry.box.Parent then
+            entry.box.Transparency = S.hitboxTransparency
+        end
+    end
+end
+
+--=====================================================================
+-- PLAYER LIST
+--=====================================================================
+
+F.refreshPlayerList = function()
+    local list = S.playerListRows
+    for _, row in pairs(list) do
+        if row.frame then row.frame:Destroy() end
+    end
+    for k in pairs(list) do list[k] = nil end
+
+    local idx = 2
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            idx = idx + 1
+
+            local rowFrame = Instance.new("Frame")
+            rowFrame.Size = UDim2.new(1, -10, 0, 36)
+            rowFrame.LayoutOrder = idx
+            rowFrame.BackgroundColor3 = C.CARD
+            rowFrame.BackgroundTransparency = C.CARD_TRANSP
+            rowFrame.BorderSizePixel = 0
+            rowFrame.ZIndex = 7
+            rowFrame.Parent = playersTab
+            Instance.new("UICorner", rowFrame).CornerRadius = UDim.new(0, 6)
+            addTransp(rowFrame)
+
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Size = UDim2.new(1, -135, 1, 0)
+            nameLbl.Position = UDim2.new(0, 10, 0, 0)
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.Text = p.Name
+            nameLbl.TextColor3 = C.TEXT
+            nameLbl.TextStrokeTransparency = 0.5
+            nameLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+            nameLbl.Font = Enum.Font.GothamMedium
+            nameLbl.TextSize = 12
+            nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            nameLbl.ZIndex = 8
+            nameLbl.Parent = rowFrame
+
+            local hitboxBtn = Instance.new("TextButton")
+            hitboxBtn.Size = UDim2.new(0, 64, 0, 24)
+            hitboxBtn.Position = UDim2.new(1, -132, 0.5, -12)
+            hitboxBtn.BackgroundColor3 = S.hitboxEnabledFor[p] and C.SUCCESS or C.CARD
+            hitboxBtn.BackgroundTransparency = C.CARD_TRANSP
+            hitboxBtn.BorderSizePixel = 0
+            hitboxBtn.Text = S.hitboxEnabledFor[p] and "HITBOX: ON" or "HITBOX"
+            hitboxBtn.TextColor3 = C.TEXT
+            hitboxBtn.TextStrokeTransparency = 0.5
+            hitboxBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+            hitboxBtn.Font = Enum.Font.GothamBold
+            hitboxBtn.TextSize = 9
+            hitboxBtn.AutoButtonColor = false
+            hitboxBtn.ZIndex = 8
+            hitboxBtn.Parent = rowFrame
+            Instance.new("UICorner", hitboxBtn).CornerRadius = UDim.new(0, 5)
+            addTransp(hitboxBtn)
+
+            local attBtn = Instance.new("TextButton")
+            attBtn.Size = UDim2.new(0, 62, 0, 24)
+            attBtn.Position = UDim2.new(1, -64, 0.5, -12)
+            attBtn.BackgroundColor3 = (S.persistentAttachActive and S.persistentAttachTarget == p)
+                and C.WARNING or C.ACCENT_D
+            attBtn.BackgroundTransparency = C.CARD_TRANSP
+            attBtn.BorderSizePixel = 0
+            attBtn.Text = (S.persistentAttachActive and S.persistentAttachTarget == p)
+                and "STOP" or "ATTACH"
+            attBtn.TextColor3 = C.TEXT
+            attBtn.TextStrokeTransparency = 0.5
+            attBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+            attBtn.Font = Enum.Font.GothamBold
+            attBtn.TextSize = 9
+            attBtn.AutoButtonColor = false
+            attBtn.ZIndex = 8
+            attBtn.Parent = rowFrame
+            Instance.new("UICorner", attBtn).CornerRadius = UDim.new(0, 5)
+            addTransp(attBtn)
+
+            hitboxBtn.MouseButton1Click:Connect(function()
+                setHitboxFor(p, not S.hitboxEnabledFor[p])
+            end)
+
+            attBtn.MouseButton1Click:Connect(function()
+                if S.persistentAttachActive and S.persistentAttachTarget == p then
+                    F.stopPersistentAttach(true)
+                else
+                    startPersistentAttach(p)
+                end
+                F.refreshPlayerList()
+            end)
+
+            list[p] = { frame = rowFrame, hitboxBtn = hitboxBtn, attachBtn = attBtn }
+        end
+    end
+end
+
+--=====================================================================
+-- AUTO BLACK FLASH
+--=====================================================================
+
+local function pressKeyOnce(keyCode, holdTime)
+    holdTime = holdTime or 0.03
+    if keypress and keyrelease then
+        local ok = pcall(function()
+            keypress(keyCode)
+            task.wait(holdTime)
+            keyrelease(keyCode)
+        end)
+        if ok then return "keypress" end
+    end
+    if keyclick then
+        local ok = pcall(function() keyclick(keyCode) end)
+        if ok then return "keyclick" end
+    end
+    local VirtualInputManager = game:GetService("VirtualInputManager")
+    if VirtualInputManager then
+        local ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+            task.wait(holdTime)
+            VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+        end)
+        if ok then return "VirtualInputManager" end
+    end
+    return "failed"
+end
+
+local function triggerAutoBlackFlash()
+    if not S.autoBlackFlashActive or S.autoBfRunning then return end
+    S.autoBfRunning = true
+    task.spawn(function()
+        task.wait(C.AUTO_BF_DELAY)
+        if S.autoBlackFlashActive then
+            S.autoBfIgnoreUntil = os.clock() + C.AUTO_BF_IGNORE_WINDOW
+            pressKeyOnce(C.AUTO_BF_KEY, 0.03)
+        end
+        task.wait(0.15)
+        S.autoBfRunning = false
+    end)
+end
+
+F.setAutoBlackFlash = function(state)
+    S.autoBlackFlashActive = state
+    if not state then
+        S.autoBfRunning = false
+        S.autoBfIgnoreUntil = 0
+    end
+    autoBfToggle.set(state)
+    updateGui()
+end
+
+--=====================================================================
+-- SPEED HACK / NO CLIP / INFINITE JUMP
+--=====================================================================
+
+RunService.RenderStepped:Connect(function()
+    if S.speedHackEnabled then
+        local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        if hum and hum.WalkSpeed ~= S.speedHackValue then
+            hum.WalkSpeed = S.speedHackValue
+        end
+    end
+
+    if S.noclipEnabled then
+        local char = player.Character
+        if char then
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then
+                    part.CanCollide = false
+                end
+            end
+        end
+    end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+    if S.infiniteJumpEnabled then
+        local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+end)
+
+--=====================================================================
+-- MACRO
+--=====================================================================
+
+local function setMacroStatus(text)
+    macroStatusLabel.Text = text
+end
+
+local function updateMacroButtons()
+    macroRecBtn.Text = S.macroRecording and "■ STOP REC (F6)" or "● REC (F6)"
+    macroRecBtn.BackgroundColor3 = S.macroRecording
+        and Color3.fromRGB(220, 70, 70) or Color3.fromRGB(165, 45, 45)
+    macroPlayBtn.Text = S.macroPlaying and "■ PLAYING..." or "▶ PLAY (F7)"
+    macroPlayBtn.BackgroundColor3 = S.macroPlaying
+        and Color3.fromRGB(220, 140, 50) or Color3.fromRGB(45, 130, 65)
+end
+
+local function macroSendKey(keyCode, down)
+    local VIM = game:GetService("VirtualInputManager")
+    if VIM then
+        pcall(function() VIM:SendKeyEvent(down, keyCode, false, game) end)
+        return
+    end
+    if down and keypress then pcall(function() keypress(keyCode) end)
+    elseif not down and keyrelease then pcall(function() keyrelease(keyCode) end) end
+end
+
+local function releaseAllMacroKeys()
+    for keyCode, _ in pairs(S.macroActiveKeys) do
+        macroSendKey(keyCode, false)
+    end
+    S.macroActiveKeys = {}
+end
+
+local function stopMacroRecording()
+    if not S.macroRecording then return end
+    S.macroRecording = false
+    local lastPosT = #S.macroFrames > 0 and S.macroFrames[#S.macroFrames].t or 0
+    local lastKeyT = #S.macroKeyEvents > 0 and S.macroKeyEvents[#S.macroKeyEvents].t or 0
+    S.macroDuration = math.max(lastPosT, lastKeyT)
+    setMacroStatus(string.format("Ready: %d pos, %d keys, %.2fs",
+        #S.macroFrames, #S.macroKeyEvents, S.macroDuration))
+    updateMacroButtons()
+end
+
+F.stopMacroPlayback = function()
+    if not S.macroPlaying then return end
+    S.macroPlaying = false
+    releaseAllMacroKeys()
+    S.macroPlayIndex = 1
+    S.macroKeyPlayIndex = 1
+    local character = player.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    if hrp then
+        pcall(function()
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    if S.bodyVelocity and S.bodyVelocity.Parent then
+        pcall(function() S.bodyVelocity.Velocity = Vector3.zero end)
+    end
+    S.lastFlyEndTime = os.clock()
+    setMacroStatus(string.format("Stopped (%d pos, %d keys)",
+        #S.macroFrames, #S.macroKeyEvents))
+    updateMacroButtons()
+end
+
+local function startMacroRecording()
+    if S.macroPlaying then F.stopMacroPlayback() end
+    if S.persistentAttachActive then F.stopPersistentAttach(true) end
+    if S.tpAttachActive then stopTpAttach() end
+    S.macroFrames = {}
+    S.macroKeyEvents = {}
+    S.macroActiveKeys = {}
+    S.macroRecording = true
+    S.macroStartTime = os.clock()
+    S.macroLastRecordTime = 0
+    S.macroDuration = 0
+    S.macroPlayIndex = 1
+    S.macroKeyPlayIndex = 1
+    setMacroStatus("● REC...")
+    updateMacroButtons()
+end
+
+local function startMacroPlayback()
+    if #S.macroFrames == 0 and #S.macroKeyEvents == 0 then
+        setMacroStatus("Empty — record first!")
+        return
+    end
+    if S.macroRecording then stopMacroRecording() end
+    if S.flying then disableFly() end
+    if S.persistentAttachActive then F.stopPersistentAttach(true) end
+    if S.tpAttachActive then stopTpAttach() end
+
+    S.macroPlaying = true
+    S.macroPlayStart = os.clock()
+    S.macroPlayIndex = 1
+    S.macroKeyPlayIndex = 1
+    S.macroActiveKeys = {}
+    setMacroStatus("▶ PLAY...")
+    updateMacroButtons()
+end
+
+--=====================================================================
+-- CONFIG
+--=====================================================================
+
+local function setConfigStatus(text, col)
+    configStatusLabel.Text = text
+    configStatusLabel.TextColor3 = col or C.TEXT_DIM
+end
+
+F.saveConfig = function(silent)
+    if type(writefile) ~= "function" then
+        setConfigStatus("Config: writefile unavailable", C.DANGER)
+        return false
+    end
+
+    local data = {
+        baseSpeed = S.baseSpeed,
+        attachSpeed = C.ATTACH_APPROACH_SPEED,
+        attachDist = S.persistentAttachDist,
+        espEnabled = S.espEnabled,
+        espHealth = S.espHealthEnabled,
+        espDistance = S.espDistanceEnabled,
+        fovEnabled = S.fovChangerEnabled,
+        fovValue = S.fovChangerValue,
+        uiTransparency = S.uiTransparency,
+        autoBf = S.autoBlackFlashActive,
+        hitboxSize = S.hitboxSize,
+        hitboxTransparency = S.hitboxTransparency,
+        lockOnEnabled = S.lockOnEnabled,
+        lockOnKey = S.lockOnKey.Name,
+        lockOnMaxDist = C.LOCK_ON_MAX_DIST,
+        speedHackEnabled = S.speedHackEnabled,
+        speedHackValue = S.speedHackValue,
+        infiniteJumpEnabled = S.infiniteJumpEnabled,
+        noclipEnabled = S.noclipEnabled,
+        macroLoop = S.macroPlayLoop,
+    }
+
+    local okEncode, encoded = pcall(function() return HttpService:JSONEncode(data) end)
+    if not okEncode or not encoded then
+        setConfigStatus("Config: encode failed", C.DANGER)
+        return false
+    end
+
+    local okWrite = pcall(function() writefile(C.CONFIG_FILE, encoded) end)
+    if okWrite then
+        setConfigStatus("Config saved (" .. os.date("%H:%M:%S") .. ")", C.SUCCESS)
+        if not silent then print("[ButuzHub] Config saved to " .. C.CONFIG_FILE) end
+        return true
+    else
+        setConfigStatus("Config: write error", C.DANGER)
+        return false
+    end
+end
+
+F.loadConfig = function(silent)
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        setConfigStatus("Config: readfile unavailable", C.DANGER)
+        return false
+    end
+    if not isfile(C.CONFIG_FILE) then
+        setConfigStatus("Config: file not found", C.WARNING)
+        return false
+    end
+
+    local okRead, raw = pcall(function() return readfile(C.CONFIG_FILE) end)
+    if not okRead or type(raw) ~= "string" or raw == "" then
+        setConfigStatus("Config: read error", C.DANGER)
+        return false
+    end
+
+    local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not okDecode or type(data) ~= "table" then
+        setConfigStatus("Config: decode failed", C.DANGER)
+        return false
+    end
+
+    if type(data.baseSpeed) == "number" then
+        S.baseSpeed = math.clamp(math.floor(data.baseSpeed), C.MIN_SPEED, C.MAX_SPEED)
+        speedSlider.set(S.baseSpeed)
+    end
+    if type(data.attachSpeed) == "number" then
+        C.ATTACH_APPROACH_SPEED = math.clamp(math.floor(data.attachSpeed), C.ATTACH_MIN_SPEED, C.ATTACH_MAX_SPEED)
+        attachSpeedSlider.set(C.ATTACH_APPROACH_SPEED)
+    end
+    if type(data.attachDist) == "number" then
+        S.persistentAttachDist = math.clamp(data.attachDist, 0, 5)
+        attachDistSlider.set(S.persistentAttachDist)
+    end
+    if type(data.espHealth) == "boolean" then
+        S.espHealthEnabled = data.espHealth
+        healthToggle.set(S.espHealthEnabled)
+        F.refreshESPEntries()
+    end
+    if type(data.espDistance) == "boolean" then
+        S.espDistanceEnabled = data.espDistance
+        distanceToggle.set(S.espDistanceEnabled)
+        F.refreshESPEntries()
+    end
+    if type(data.espEnabled) == "boolean" then
+        if data.espEnabled ~= S.espEnabled then F.setESP(data.espEnabled) else espToggle.set(S.espEnabled) end
+    end
+    if type(data.fovValue) == "number" then
+        S.fovChangerValue = math.clamp(math.floor(data.fovValue), C.FOV_MIN, C.FOV_MAX)
+        fovSlider.set(S.fovChangerValue)
+    end
+    if type(data.fovEnabled) == "boolean" then
+        S.fovChangerEnabled = data.fovEnabled
+        fovToggle.set(S.fovChangerEnabled)
+        if not S.fovChangerEnabled then
+            local cam = workspace.CurrentCamera
+            if cam and S.baseFov then cam.FieldOfView = S.baseFov end
+        end
+    end
+    if type(data.uiTransparency) == "number" then
+        applyUITransparency(math.clamp(data.uiTransparency, 0, 1))
+        uiTranspSlider.set(S.uiTransparency)
+    end
+    if type(data.autoBf) == "boolean" then
+        if data.autoBf ~= S.autoBlackFlashActive then F.setAutoBlackFlash(data.autoBf)
+        else autoBfToggle.set(S.autoBlackFlashActive) end
+    end
+    if type(data.hitboxSize) == "number" then
+        S.hitboxSize = math.clamp(math.floor(data.hitboxSize), C.HB_MIN, C.HB_MAX)
+        hitboxSizeSlider.set(S.hitboxSize)
+        updateAllHitboxSizes()
+    end
+    if type(data.hitboxTransparency) == "number" then
+        S.hitboxTransparency = math.clamp(data.hitboxTransparency, 0, 1)
+        hitboxTranspSlider.set(S.hitboxTransparency)
+        updateAllHitboxTransparencies()
+    end
+    if type(data.lockOnKey) == "string" then
+        local kc = Enum.KeyCode[data.lockOnKey]
+        if kc then S.lockOnKey = kc end
+    end
+    if type(data.lockOnMaxDist) == "number" then
+        C.LOCK_ON_MAX_DIST = math.clamp(math.floor(data.lockOnMaxDist), C.LOCK_ON_DIST_MIN, C.LOCK_ON_DIST_MAX)
+        lockOnDistSlider.set(C.LOCK_ON_MAX_DIST)
+    end
+    if type(data.lockOnEnabled) == "boolean" then
+        if data.lockOnEnabled then
+            local t = F.getLockOnTarget()
+            if t then startLockOn(t) else S.lockOnEnabled = true F.updateLockOnUI() end
+        else
+            F.stopLockOn()
+        end
+    end
+    if type(data.speedHackEnabled) == "boolean" then
+        S.speedHackEnabled = data.speedHackEnabled
+        speedHackToggle.set(S.speedHackEnabled)
+    end
+    if type(data.speedHackValue) == "number" then
+        S.speedHackValue = math.clamp(math.floor(data.speedHackValue), 16, 500)
+        speedHackSlider.set(S.speedHackValue)
+    end
+    if type(data.infiniteJumpEnabled) == "boolean" then
+        S.infiniteJumpEnabled = data.infiniteJumpEnabled
+        infiniteJumpToggle.set(S.infiniteJumpEnabled)
+    end
+    if type(data.noclipEnabled) == "boolean" then
+        S.noclipEnabled = data.noclipEnabled
+        noclipToggle.set(S.noclipEnabled)
+    end
+    if type(data.macroLoop) == "boolean" then
+        S.macroPlayLoop = data.macroLoop
+        macroLoopToggle.set(S.macroPlayLoop)
+    end
+
+    updateGui()
+    setConfigStatus("Config loaded (" .. os.date("%H:%M:%S") .. ")", C.SUCCESS)
+    if not silent then print("[ButuzHub] Config loaded from " .. C.CONFIG_FILE) end
+    return true
+end
+
+saveConfigBtn.MouseButton1Click:Connect(function() F.saveConfig(false) end)
+loadConfigBtn.MouseButton1Click:Connect(function() F.loadConfig(false) end)
+
+--=====================================================================
+-- WIRE CALLBACKS
+--=====================================================================
+
+flyToggle.onChange = function(v) setFlying(v) end
+speedSlider.onChange = function(v) S.baseSpeed = v end
+attachSpeedSlider.onChange = function(v) C.ATTACH_APPROACH_SPEED = v end
+attachDistSlider.onChange = function(v) S.persistentAttachDist = v end
+
+tpBehindBtn.MouseButton1Click:Connect(function() teleportBehindAimedPlayer() end)
+detachBtn.MouseButton1Click:Connect(function()
+    if S.persistentAttachActive then F.stopPersistentAttach(true) end
+    if S.tpAttachActive then stopTpAttach() end
+    F.refreshPlayerList()
+    updateGui()
+end)
+
+espToggle.onChange = function(v) F.setESP(v) end
+healthToggle.onChange = function(v) S.espHealthEnabled = v F.refreshESPEntries() end
+distanceToggle.onChange = function(v) S.espDistanceEnabled = v F.refreshESPEntries() end
+
+fovToggle.onChange = function(v)
+    S.fovChangerEnabled = v
+    if not v then
+        local cam = workspace.CurrentCamera
+        if cam and S.baseFov then cam.FieldOfView = S.baseFov end
+    end
+end
+fovSlider.onChange = function(v) S.fovChangerValue = v end
+
+lockOnToggle.onChange = function(v)
+    if v then
+        if S.lockOnEnabled then return end
+        local target = F.getLockOnTarget()
+        if target then startLockOn(target)
+        else
+            S.lockOnEnabled = true
+            S.lockOnTarget = nil
+            local cam = workspace.CurrentCamera
+            if cam then S.lockOnLookVec = cam.CFrame.LookVector end
+            F.updateLockOnUI()
+        end
+    else
+        F.stopLockOn()
+    end
+end
+
+autoBfToggle.onChange = function(v) F.setAutoBlackFlash(v) end
+
+hitboxSizeSlider.onChange = function(v) S.hitboxSize = v updateAllHitboxSizes() end
+hitboxTranspSlider.onChange = function(v) S.hitboxTransparency = v updateAllHitboxTransparencies() end
+
+allOnBtn.MouseButton1Click:Connect(function()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then setHitboxFor(p, true) end
+    end
+end)
+allOffBtn.MouseButton1Click:Connect(function()
+    for _, p in ipairs(Players:GetPlayers()) do setHitboxFor(p, false) end
+end)
+
+speedHackToggle.onChange = function(v) S.speedHackEnabled = v end
+speedHackSlider.onChange = function(v) S.speedHackValue = v end
+
+infiniteJumpToggle.onChange = function(v) S.infiniteJumpEnabled = v end
+
+noclipToggle.onChange = function(v)
+    S.noclipEnabled = v
+    if not v then
+        local char = player.Character
+        if char then
+            for _, part in ipairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.CanCollide = true
+                end
+            end
+        end
+    end
+end
+
+macroRecBtn.MouseButton1Click:Connect(function()
+    if S.macroRecording then stopMacroRecording() else startMacroRecording() end
+end)
+macroPlayBtn.MouseButton1Click:Connect(function()
+    if S.macroPlaying then F.stopMacroPlayback() else startMacroPlayback() end
+end)
+macroStopBtn.MouseButton1Click:Connect(function()
+    if S.macroRecording then stopMacroRecording() end
+    if S.macroPlaying then F.stopMacroPlayback() end
+end)
+macroLoopToggle.onChange = function(v) S.macroPlayLoop = v end
+
+--=====================================================================
+-- INPUT
+--=====================================================================
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+
+    if S.listeningForKey then
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode == Enum.KeyCode.Escape then
+                S.listeningForKey = false
+                S.listeningForKeyType = nil
+                F.updateLockOnKeyUI()
+            elseif input.KeyCode == Enum.KeyCode.Backspace then
+                if S.listeningForKeyType == "lockon" then S.lockOnKey = C.DEFAULT_LOCK_KEY end
+                S.listeningForKey = false
+                S.listeningForKeyType = nil
+                F.updateLockOnKeyUI()
+                F.saveConfig(true)
+            else
+                if S.listeningForKeyType == "lockon" then S.lockOnKey = input.KeyCode end
+                S.listeningForKey = false
+                S.listeningForKeyType = nil
+                F.updateLockOnKeyUI()
+                F.saveConfig(true)
+            end
+        end
+        return
+    end
+
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        if S.macroRecording
+           and input.KeyCode ~= Enum.KeyCode.F6
+           and input.KeyCode ~= Enum.KeyCode.F7
+           and input.KeyCode ~= Enum.KeyCode.F8
+           and input.KeyCode ~= C.GUI_TOGGLE_KEY
+           and input.KeyCode ~= S.lockOnKey then
+            table.insert(S.macroKeyEvents, {
+                t = os.clock() - S.macroStartTime,
+                key = input.KeyCode,
+                down = true,
+            })
+        end
+    end
+
+    if input.KeyCode == C.GUI_TOGGLE_KEY then
+        window.Visible = not window.Visible
+        return
+    end
+    if input.KeyCode == S.lockOnKey then
+        F.toggleLockOn()
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.F8 then
+        if S.macroRecording then stopMacroRecording() end
+        if S.macroPlaying then F.stopMacroPlayback() end
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.F7 then
+        if S.macroPlaying then F.stopMacroPlayback() else startMacroPlayback() end
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.F6 then
+        if S.macroRecording then stopMacroRecording() else startMacroRecording() end
+        return
+    end
+
+    if S.macroPlaying then return end
+
+    if input.KeyCode == C.TOGGLE_KEY then
+        setFlying(not S.flying)
+    elseif input.KeyCode == C.BOOST_KEY then
+        S.boosting = true
+    elseif input.KeyCode == C.TP_BEHIND_KEY then
+        teleportBehindAimedPlayer()
+    elseif input.KeyCode == C.AUTO_BF_KEY then
+        if S.autoBlackFlashActive and os.clock() >= S.autoBfIgnoreUntil then
+            triggerAutoBlackFlash()
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Keyboard and S.macroRecording then
+        if input.KeyCode ~= Enum.KeyCode.F6
+           and input.KeyCode ~= Enum.KeyCode.F7
+           and input.KeyCode ~= Enum.KeyCode.F8
+           and input.KeyCode ~= C.GUI_TOGGLE_KEY
+           and input.KeyCode ~= S.lockOnKey then
+            table.insert(S.macroKeyEvents, {
+                t = os.clock() - S.macroStartTime,
+                key = input.KeyCode,
+                down = false,
+            })
+        end
+    end
+    if S.macroPlaying then return end
+    if input.KeyCode == C.BOOST_KEY then S.boosting = false end
+end)
+
+--=====================================================================
+-- MAIN LOOP
+--=====================================================================
+
+RunService.RenderStepped:Connect(function(dt)
+    if S.macroRecording then
+        local now = os.clock()
+        if now - S.macroLastRecordTime >= C.MACRO_RECORD_INTERVAL then
+            S.macroLastRecordTime = now
+            local character = player.Character
+            local hrp = character and character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                table.insert(S.macroFrames, { t = now - S.macroStartTime, cf = hrp.CFrame })
+            end
+        end
+    end
+
+    if S.macroPlaying then
+        local character = player.Character
+        local hrp = character and character:FindFirstChild("HumanoidRootPart")
+        local hum = character and character:FindFirstChildOfClass("Humanoid")
+        if not hrp or not hum then F.stopMacroPlayback() return end
+
+        local elapsed = os.clock() - S.macroPlayStart
+
+        if elapsed >= S.macroDuration then
+            if S.macroPlayLoop then
+                releaseAllMacroKeys()
+                S.macroPlayStart = os.clock()
+                S.macroPlayIndex = 1
+                S.macroKeyPlayIndex = 1
+                elapsed = 0
+            else
+                F.stopMacroPlayback()
+                return
+            end
+        end
+
+        while S.macroPlayIndex < #S.macroFrames and S.macroFrames[S.macroPlayIndex].t <= elapsed do
+            S.macroPlayIndex += 1
+        end
+
+        while S.macroKeyPlayIndex <= #S.macroKeyEvents
+              and S.macroKeyEvents[S.macroKeyPlayIndex].t <= elapsed do
+            local ev = S.macroKeyEvents[S.macroKeyPlayIndex]
+            macroSendKey(ev.key, ev.down)
+            if ev.down then S.macroActiveKeys[ev.key] = true
+            else S.macroActiveKeys[ev.key] = nil end
+            S.macroKeyPlayIndex += 1
+        end
+
+        if #S.macroFrames > 0 then
+            local curr, prev, alpha
+            if S.macroPlayIndex > #S.macroFrames then
+                curr = S.macroFrames[#S.macroFrames]
+                prev = curr
+                alpha = 0
+            else
+                curr = S.macroFrames[S.macroPlayIndex]
+                prev = (S.macroPlayIndex > 1) and S.macroFrames[S.macroPlayIndex - 1] or curr
+                local t0, t1 = prev.t, curr.t
+                alpha = (t1 > t0) and math.clamp((elapsed - t0) / (t1 - t0), 0, 1) or 0
+            end
+
+            local targetPos = prev.cf.Position:Lerp(curr.cf.Position, alpha)
+            local look = prev.cf.LookVector:Lerp(curr.cf.LookVector, alpha)
+            if look.Magnitude > 0.001 then look = look.Unit else look = curr.cf.LookVector end
+            local targetCF = CFrame.lookAt(targetPos, targetPos + look)
+
+            hum.AutoRotate = false
+            hrp.Anchored = false
+
+            ensureMovers(hrp)
+            local diff = targetPos - hrp.Position
+            local dist = diff.Magnitude
+            if dist > 0.05 then
+                S.bodyVelocity.Velocity = diff.Unit * math.min(dist * 15, 500)
+            else
+                S.bodyVelocity.Velocity = Vector3.zero
+            end
+            S.bodyGyro.CFrame = targetCF
+        end
+        return
+    end
+
+    if S.persistentAttachActive then
+        local tChar = S.persistentAttachTarget and S.persistentAttachTarget.Character
+        local tHRP  = tChar and tChar:FindFirstChild("HumanoidRootPart")
+        local tHum  = tChar and tChar:FindFirstChildOfClass("Humanoid")
+        local mChar = player.Character
+        local mHRP  = mChar and mChar:FindFirstChild("HumanoidRootPart")
+        local mHum  = mChar and mChar:FindFirstChildOfClass("Humanoid")
+
+        if not mHRP or not mHum or mHum.Health <= 0 then return end
+        if not tHRP or not tHum or tHum.Health <= 0 then return end
+
+        local attachCF = getFrontCFrame(tHRP)
+        if mHum then mHum.AutoRotate = false end
+        mHRP.Anchored = false
+
+        if S.persistentAttachPhase == "approaching" then
+            local diff = attachCF.Position - mHRP.Position
+            local dist = diff.Magnitude
+            if dist <= C.ATTACH_ARRIVE_DIST then
+                S.persistentAttachPhase = "attached"
+                mHRP.CFrame = attachCF
+                mHRP.AssemblyLinearVelocity = Vector3.zero
+                mHRP.AssemblyAngularVelocity = Vector3.zero
+                if S.bodyVelocity then S.bodyVelocity.Velocity = Vector3.zero end
+                if S.bodyGyro then S.bodyGyro.CFrame = attachCF end
+            else
+                ensureMovers(mHRP)
+                S.bodyVelocity.Velocity = diff.Unit * C.ATTACH_APPROACH_SPEED
+                S.bodyGyro.CFrame = attachCF
+            end
+        else
+            mHRP.CFrame = attachCF
+            mHRP.AssemblyLinearVelocity = Vector3.zero
+            mHRP.AssemblyAngularVelocity = Vector3.zero
+            if S.bodyVelocity then S.bodyVelocity.Velocity = Vector3.zero end
+            if S.bodyGyro then S.bodyGyro.CFrame = attachCF end
+        end
+        return
+    end
+
+    if S.tpAttachActive then
+        if os.clock() >= S.tpAttachEndTime then
+            stopTpAttach()
+        else
+            local tChar = S.tpAttachTarget and S.tpAttachTarget.Character
+            local tHRP = tChar and tChar:FindFirstChild("HumanoidRootPart")
+            local mChar = player.Character
+            local mHRP = mChar and mChar:FindFirstChild("HumanoidRootPart")
+            local mHum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+            if tHRP and mHRP then
+                local cf = getBehindCFrame(tHRP)
+                if mHum then mHum.AutoRotate = false end
+                mHRP.CFrame = cf
+                mHRP.AssemblyLinearVelocity = Vector3.zero
+                mHRP.AssemblyAngularVelocity = Vector3.zero
+                if S.bodyVelocity then S.bodyVelocity.Velocity = Vector3.zero end
+                if S.bodyGyro then S.bodyGyro.CFrame = cf end
+                if S.tpAttachGyro and S.tpAttachGyro.Parent then S.tpAttachGyro.CFrame = cf end
+            else
+                stopTpAttach()
+            end
+        end
+        return
+    end
+
+    if not S.flying then return end
+    local character = player.Character
+    if not character then return end
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+    local hum = character:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum then return end
+
+    ensureMovers(hrp)
+    if hrp.Anchored then hrp.Anchored = false end
+
+    local now = os.clock()
+    if S.lastFlyPos and S.lastFlyTime and (now - S.lastFlyTime) < 0.25 then
+        local expected = S.currentVelocity.Magnitude * (now - S.lastFlyTime)
+        local actual = (hrp.Position - S.lastFlyPos).Magnitude
+        if actual > math.max(15, expected + 10) then
+            S.rubberbandTimer = 0.5
+            S.currentVelocity = Vector3.zero
+        end
+    end
+    S.lastFlyPos = hrp.Position
+    S.lastFlyTime = now
+
+    if S.rubberbandTimer > 0 then
+        S.rubberbandTimer = math.max(0, S.rubberbandTimer - dt)
+        S.currentVelocity = Vector3.zero
+        if S.bodyVelocity then S.bodyVelocity.Velocity = Vector3.zero end
+        return
+    end
+
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local look = cam.CFrame.LookVector
+    local right = cam.CFrame.RightVector
+    local up = Vector3.new(0, 1, 0)
+
+    local moveDir = Vector3.zero
+    if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir += look end
+    if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDir -= look end
+    if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDir += right end
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDir -= right end
+    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then moveDir += up end
+    if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then moveDir -= up end
+    if moveDir.Magnitude > 1 then moveDir = moveDir.Unit end
+
+    local horizontal = Vector3.new(moveDir.X, 0, moveDir.Z).Magnitude
+    if horizontal > 0.1 then
+        if S.boosting then playAnim(C.ANIM_BOOST) else playAnim(C.ANIM_FLY) end
+    else
+        playAnim(C.ANIM_HOVER)
+    end
+
+    local rawSpeed = S.baseSpeed * (S.boosting and C.BOOST_MULTIPLIER or 1)
+    local speed = math.min(rawSpeed, C.SAFE_MAX_SPEED)
+    local target = moveDir * speed
+    local alpha = math.clamp(dt * C.SMOOTHING, 0, 1)
+    S.currentVelocity = S.currentVelocity:Lerp(target, alpha)
+
+    S.bodyVelocity.Velocity = S.currentVelocity
+    S.bodyGyro.CFrame = cam.CFrame
+
+    local targetFov = (S.boosting and S.baseFov) and C.FOV_BOOST or S.baseFov
+    if targetFov then
+        local fa = math.clamp(dt * C.FOV_LERP_SPEED, 0, 1)
+        cam.FieldOfView = cam.FieldOfView + (targetFov - cam.FieldOfView) * fa
+    end
+end)
+
+--=====================================================================
+-- FOV LOOP
+--=====================================================================
+
+RunService.RenderStepped:Connect(function()
+    if S.fovChangerEnabled and not S.flying then
+        local cam = workspace.CurrentCamera
+        if cam and math.abs(cam.FieldOfView - S.fovChangerValue) > 0.1 then
+            cam.FieldOfView = S.fovChangerValue
+        end
+    end
+end)
+
+--=====================================================================
+-- PLAYER EVENTS
+--=====================================================================
+
+Players.PlayerAdded:Connect(function() F.refreshPlayerList() end)
+
+Players.PlayerRemoving:Connect(function(p)
+    S.hitboxEnabledFor[p] = nil
+    removeHitbox(p)
+    removeESP(p)
+    if S.tpAttachTarget == p then stopTpAttach() end
+    if S.persistentAttachTarget == p or S.persistentAttachRememberTarget == p then
+        F.stopPersistentAttach(true)
+    end
+    if S.lockOnTarget == p then F.stopLockOn() end
+    F.refreshPlayerList()
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.15)
+        pcall(function()
+            if S.espEnabled then
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if p ~= player then
+                        local char = p.Character
+                        if char and char:FindFirstChild("HumanoidRootPart") then
+                            if not S.espEntries[p] or S.espEntries[p].char ~= char then
+                                createESP(p)
+                            else
+                                F.syncESP(p)
+                            end
+                        else
+                            removeESP(p)
+                        end
+                    end
+                end
+            end
+            for p, enabled in pairs(S.hitboxEnabledFor) do
+                if p ~= player and enabled then
+                    local char = p.Character
+                    if char and char:FindFirstChild("HumanoidRootPart") then
+                        local entry = S.hitboxEntries[p]
+                        if not entry or entry.char ~= char or not entry.box or not entry.box.Parent then
+                            createHitbox(p)
+                        end
+                    else
+                        removeHitbox(p)
+                    end
+                end
+            end
+            if S.activeTab == "players" then F.refreshPlayerList() end
+            if S.lockOnEnabled then F.updateLockOnUI() end
+        end)
+    end
+end)
+
+--=====================================================================
+-- CHARACTER RESPAWN
+--=====================================================================
+
+player.CharacterAdded:Connect(function()
+    local rememberAttach = S.persistentAttachRememberTarget
+    local wasAttached    = S.persistentAttachActive
+
+    if S.macroRecording then stopMacroRecording() end
+    if S.macroPlaying then F.stopMacroPlayback() end
+
+    if S.flying then
+        cleanupMovers()
+        stopAllAnimations()
+        S.flying = false
+        S.boosting = false
+        S.currentVelocity = Vector3.zero
+        S.rubberbandTimer = 0
+        updateGui()
+    end
+
+    if S.tpAttachActive then stopTpAttach() end
+
+    S.bodyVelocity = nil
+    S.bodyGyro = nil
+
+    if wasAttached and rememberAttach and rememberAttach.Parent then
+        S.persistentAttachActive = true
+        S.persistentAttachPhase = "approaching"
+        S.persistentAttachTarget = rememberAttach
+        S.persistentAttachRememberTarget = rememberAttach
+        updateGui()
+    else
+        F.stopPersistentAttach(false)
+    end
+
+    S.animCache = {}
+
+    if S.persistentAttachActive then
+        task.spawn(function()
+            local tries = 0
+            while tries < 100 do
+                task.wait(0.1)
+                tries += 1
+                if not S.persistentAttachActive then return end
+                local char = player.Character
+                if char then
+                    local hum = char:FindFirstChildOfClass("Humanoid")
+                    local hrp = char:FindFirstChild("HumanoidRootPart")
+                    if hum and hrp then
+                        S.persistentAttachSavedAutoRotate = hum.AutoRotate
+                        hum.AutoRotate = false
+                        return
+                    end
+                end
+            end
+        end)
+    end
+end)
+
+--=====================================================================
+-- INIT
+--=====================================================================
+
+F.refreshPlayerList()
+updateGui()
+updateMacroButtons()
+F.updateLockOnKeyUI()
+F.updateLockOnUI()
+
+task.spawn(function()
+    task.wait(0.2)
+    pcall(function()
+        if type(isfile) == "function" and isfile(C.CONFIG_FILE) then
+            F.loadConfig(true)
+        end
+    end)
+end)
+
+print("[ButuzHub] Готово: Fly · Lock-On (Head/Torso) · Speed Hack · Noclip · Infinite Jump · ESP · Macro · Config")
