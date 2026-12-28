@@ -1,7 +1,9 @@
 --=====================================================================
 -- Multi-Waypoint HUD + Save + Auto-Loop + Server Hop
--- PATCH v4.2: server hop с фильтром по региону (DE / NL / FR)
---             через apis.rovalra.com (по jobId), кеш, 5 попыток
+-- PATCH v4.2.1: server hop с фильтром по региону (DE / NL / FR)
+--               через apis.rovalra.com (по jobId), кеш, 5 попыток
+-- FIX: listConfigNames теперь режет путь от listfiles() и пробует
+--      несколько вариантов вызова; SAVE ставит activeConfig до записи
 --=====================================================================
 
 local Players             = game:GetService("Players")
@@ -33,11 +35,8 @@ local CLICK_LABEL = {
     none   = "Click: None",
 }
 
---=====================================================================
--- v4.2: настройки региона сервер-хопа
---=====================================================================
-local PREFERRED_REGIONS_DEFAULT = { "DE", "NL", "FR" }  -- Германия, Нидерланды, Франция
-local STRICT_REGION_HOP_DEFAULT = true                  -- false = fallback на любой сервер
+local PREFERRED_REGIONS_DEFAULT = { "DE", "NL", "FR" }
+local STRICT_REGION_HOP_DEFAULT = true
 local REGION_API                = "https://apis.rovalra.com/v1/servers/details"
 
 local S = {
@@ -76,8 +75,8 @@ local S = {
     _lastAbsX = 0,
     _lastAbsY = 0,
     activeConfig = nil,
-    preferredRegions = { "DE", "NL", "FR" },  -- v4.2
-    strictRegionHop  = STRICT_REGION_HOP_DEFAULT,  -- v4.2
+    preferredRegions = { "DE", "NL", "FR" },
+    strictRegionHop  = STRICT_REGION_HOP_DEFAULT,
 }
 
 local function getRoot()
@@ -701,26 +700,48 @@ local function getConfigFile(name)
     return CONFIG_PREFIX .. sanitizeConfigName(name) .. ".json"
 end
 
+--=====================================================================
+-- FIX v4.2.1: listConfigNames — режем путь, пробуем все варианты listfiles
+--=====================================================================
 local function listConfigNames()
     if type(listfiles) ~= "function" then return nil end
-    local out = {}
-    pcall(function()
-        local files = listfiles()
-        if type(files) ~= "table" then return end
+    local out  = {}
+    local seen = {}
+
+    local function scan(folderArg)
+        local ok, files
+        if folderArg == nil then
+            ok, files = pcall(listfiles)
+        else
+            ok, files = pcall(listfiles, folderArg)
+        end
+        if not ok or type(files) ~= "table" then return end
+
         for _, f in ipairs(files) do
-            local n = f:match("^" .. CONFIG_PREFIX .. "(.+)%.json$")
-            if n then
-                local skip = false
-                if type(readfile) == "function" then
-                    local ok, content = pcall(readfile, f)
-                    if ok and type(content) == "string" and #content < 3 then
-                        skip = true
+            if type(f) == "string" then
+                local base = f:match("([^/\\]+)$") or f
+                local n = base:match("^" .. CONFIG_PREFIX .. "(.+)%.json$")
+                if n and not seen[n] then
+                    seen[n] = true
+                    local skip = false
+                    if type(readfile) == "function" then
+                        local okR, content = pcall(readfile, f)
+                        if okR and type(content) == "string" and #content < 3 then
+                            skip = true
+                        end
                     end
+                    if not skip then table.insert(out, n) end
                 end
-                if not skip then table.insert(out, n) end
             end
         end
-    end)
+    end
+
+    scan(nil)
+    scan("")
+    scan("workspace")
+    scan(".")
+
+    table.sort(out)
     return out
 end
 
@@ -799,9 +820,6 @@ local function queueAutoRejoin()
     return queued
 end
 
---=====================================================================
--- v4.2: REGION DETECTION
---=====================================================================
 local function fetchServerRegion(jobId)
     if type(game.HttpGet) ~= "function" or not jobId then return nil end
     local url = REGION_API .. "?jobId=" .. tostring(jobId)
@@ -831,9 +849,6 @@ local function fetchServerRegion(jobId)
     return nil
 end
 
---=====================================================================
--- SERVER HOP with region filter
---=====================================================================
 local function serverHop()
     local placeId = game.PlaceId
     local curJobId = game.JobId
@@ -910,12 +925,11 @@ local function serverHop()
 
             table.sort(servers, function(a, b) return a.playing > b.playing end)
 
-            -- фильтр по региону
             local filtered = {}
             local scanned = 0
             for _, srv in ipairs(servers) do
                 scanned += 1
-                if scanned > 60 then break end  -- защита от долгого сканирования
+                if scanned > 60 then break end
                 local reg = regionCache[srv.id]
                 if reg == nil then
                     reg = fetchServerRegion(srv.id) or false
@@ -990,9 +1004,6 @@ local function serverHop()
     return ok2
 end
 
---=====================================================================
--- GUI
---=====================================================================
 local W, H = 420, 640
 
 gui = Instance.new("ScreenGui")
@@ -1705,6 +1716,7 @@ end
 local cfgPicker = nil
 local renderCfgPicker = nil
 
+-- FIX v4.2.1: SAVE — ставим activeConfig ДО saveConfig, чтобы он попал в файл
 local cfgBtnW = (W - 32) / 3
 local saveCfgBtn = makeBtn(8, 580, cfgBtnW, 24, "💾 SAVE", Color3.fromRGB(50, 130, 90),
     function()
@@ -1713,13 +1725,14 @@ local saveCfgBtn = makeBtn(8, 580, cfgBtnW, 24, "💾 SAVE", Color3.fromRGB(50, 
         if name == "" then name = "default" end
         name = sanitizeConfigName(name)
         textBox.Text = name
+        S.activeConfig = name
         local ok = saveConfig(name, true)
         if ok then
-            S.activeConfig = name
             updateSaveInfo()
             setStatus("💾 сохранено → " .. name, Color3.fromRGB(50, 190, 100))
             if renderCfgPicker then renderCfgPicker() end
         else
+            S.activeConfig = nil
             setStatus("✗ ошибка сохранения", Color3.fromRGB(225, 75, 75))
         end
     end)
@@ -2221,5 +2234,6 @@ setBtnToggle(hopBtn, S.hopAfterTour, Color3.fromRGB(40, 220, 90), Color3.fromRGB
 
 tryAutoStart()
 
-print("[CoordHUD] PATCH v4.2: server hop filter regions=" .. table.concat(S.preferredRegions, ",")
+print("[CoordHUD] PATCH v4.2.1: listConfigNames fixed, SAVE sets activeConfig before write")
+print("[CoordHUD] server hop filter regions=" .. table.concat(S.preferredRegions, ",")
     .. " strict=" .. tostring(S.strictRegionHop))
