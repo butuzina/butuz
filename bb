@@ -1,9 +1,9 @@
 --=====================================================================
 -- Multi-Waypoint HUD + Save + Auto-Loop + Server Hop
--- PATCH v4.2.1: server hop с фильтром по региону (DE / NL / FR)
---               через apis.rovalra.com (по jobId), кеш, 5 попыток
--- FIX: listConfigNames теперь режет путь от listfiles() и пробует
---      несколько вариантов вызова; SAVE ставит activeConfig до записи
+-- PATCH v4.2.5: server hop фильтр регионов (DE/NL/FR), 50 попыток
+--               + AUTO-LOAD конфига
+--               + HANG кнопка = режим для новых точек
+--               + per-point ❄ = зависнуть после прибытия
 --=====================================================================
 
 local Players             = game:GetService("Players")
@@ -75,6 +75,8 @@ local S = {
     _lastAbsX = 0,
     _lastAbsY = 0,
     activeConfig = nil,
+    autoLoad = true,
+    hangOnArrive = false,   -- глобальный тоггл: применяется к НОВЫМ точкам
     preferredRegions = { "DE", "NL", "FR" },
     strictRegionHop  = STRICT_REGION_HOP_DEFAULT,
 }
@@ -571,6 +573,8 @@ local function buildStateTable()
         autoLoop = S.autoLoop,
         hopAfterTour = S.hopAfterTour,
         activeConfig = S.activeConfig,
+        autoLoad = S.autoLoad,
+        hangOnArrive = S.hangOnArrive,
         preferredRegions = S.preferredRegions,
         strictRegionHop = S.strictRegionHop,
         currentKeyName = S.currentKey and S.currentKey.Name or nil,
@@ -596,6 +600,7 @@ local function buildStateTable()
             clickWorldZ = pt.mouseWorld and pt.mouseWorld.Z or nil,
             clickIsUI = pt.mouseIsUI == true,
             clickType = pt.clickType or "left",
+            hangOnArrive = pt.hangOnArrive == true,
         })
     end
     return data
@@ -632,6 +637,7 @@ local function applyStateTable(data)
                     mouseWorld = mouseWorld,
                     mouseIsUI = p.clickIsUI == true,
                     clickType = type(p.clickType) == "string" and p.clickType or "left",
+                    hangOnArrive = p.hangOnArrive == true,
                 })
             end
         end
@@ -648,6 +654,8 @@ local function applyStateTable(data)
     else
         S.activeConfig = nil
     end
+    if data.autoLoad ~= nil then S.autoLoad = data.autoLoad ~= false end
+    if data.hangOnArrive ~= nil then S.hangOnArrive = data.hangOnArrive == true end
     if type(data.preferredRegions) == "table" then
         local regs = {}
         for _, r in ipairs(data.preferredRegions) do
@@ -700,9 +708,6 @@ local function getConfigFile(name)
     return CONFIG_PREFIX .. sanitizeConfigName(name) .. ".json"
 end
 
---=====================================================================
--- FIX v4.2.1: listConfigNames — режем путь, пробуем все варианты listfiles
---=====================================================================
 local function listConfigNames()
     if type(listfiles) ~= "function" then return nil end
     local out  = {}
@@ -890,12 +895,12 @@ local function serverHop()
 
     local serverToJoin = nil
     local regionCache = {}
-    local totalAttempts = STRICT and 5 or 3
+    local totalAttempts = 50
 
     for attempt = 1, totalAttempts do
         local data = fetchServerList()
         if data == "rate" then
-            dprint("attempt " .. attempt .. ": rate limited, wait 3s")
+            dprint("attempt " .. attempt .. "/" .. totalAttempts .. ": rate limited, wait 3s")
             task.wait(3)
         elseif data then
             local servers = {}
@@ -911,7 +916,8 @@ local function serverHop()
             end
 
             if #servers == 0 then
-                dprint("attempt " .. attempt .. ": no >=" .. MIN_PLAYERS .. ", fallback to any")
+                dprint("attempt " .. attempt .. "/" .. totalAttempts
+                    .. ": no >=" .. MIN_PLAYERS .. ", fallback to any")
                 for _, srv in ipairs(data.data) do
                     if type(srv) == "table" and type(srv.id) == "string"
                        and srv.id ~= curJobId
@@ -947,19 +953,24 @@ local function serverHop()
             if #filtered > 0 then
                 local pool = math.min(#filtered, 5)
                 serverToJoin = filtered[math.random(1, pool)]
-                dprint("attempt " .. attempt .. ": picked " .. serverToJoin.id
+                dprint("attempt " .. attempt .. "/" .. totalAttempts
+                    .. ": picked " .. serverToJoin.id
                     .. " (" .. serverToJoin.playing .. "/" .. serverToJoin.maxPlayers
                     .. ") region=" .. tostring(regionCache[serverToJoin.id]))
                 break
             elseif not STRICT and #servers > 0 then
                 local pool = math.min(#servers, 5)
                 serverToJoin = servers[math.random(1, pool)]
-                dprint("attempt " .. attempt .. ": strict=false fallback -> "
+                dprint("attempt " .. attempt .. "/" .. totalAttempts
+                    .. ": strict=false fallback -> "
                     .. serverToJoin.id .. " region=" .. tostring(regionCache[serverToJoin.id]))
                 break
             else
-                dprint("attempt " .. attempt .. ": no servers in preferred regions")
+                dprint("attempt " .. attempt .. "/" .. totalAttempts
+                    .. ": no servers in preferred regions")
             end
+        else
+            dprint("attempt " .. attempt .. "/" .. totalAttempts .. ": fetch failed")
         end
         if attempt < totalAttempts then task.wait(1.5) end
     end
@@ -1350,11 +1361,28 @@ goNext = function()
             task.wait(0.05)
             executeAction(pt)
             task.wait(S.tourDelay)
-            if hover and hover.Parent then pcall(function() hover:Destroy() end) end
-            restoreArrivalCamera()
-            if S.tourActive then
-                S.tourIndex = S.tourIndex + 1
-                goNext()
+            if pt.hangOnArrive then
+                S.tourActive = false
+                restoreArrivalCamera()
+                if hover and hover.Parent then hover.Velocity = Vector3.zero end
+                local curIdx = S.tourIndex
+                S.tourIndex = curIdx + 1
+                local isLast = (curIdx >= #S.points)
+                if S.tourIndex > #S.points then S.tourIndex = 1 end
+                if isLast then
+                    setStatus(string.format("🧊 HANG #%d (last) — TOUR → сброс", curIdx),
+                        Color3.fromRGB(100, 180, 255))
+                else
+                    setStatus(string.format("🧊 HANG #%d — TOUR → #%d", curIdx, S.tourIndex),
+                        Color3.fromRGB(100, 180, 255))
+                end
+            else
+                if hover and hover.Parent then pcall(function() hover:Destroy() end) end
+                restoreArrivalCamera()
+                if S.tourActive then
+                    S.tourIndex = S.tourIndex + 1
+                    goNext()
+                end
             end
         end)
     end)
@@ -1371,8 +1399,8 @@ startTour = function()
     if S.tourActive then
         setStatus("уже идёт", Color3.fromRGB(255, 175, 65)); return
     end
+    if S.tourIndex < 1 or S.tourIndex > #S.points then S.tourIndex = 1 end
     S.tourActive = true
-    S.tourIndex = 1
     goNext()
 end
 
@@ -1548,9 +1576,39 @@ local function renderList()
                 idx.Font = Enum.Font.GothamBold; idx.TextSize = 11
                 idx.TextXAlignment = Enum.TextXAlignment.Left; idx.Parent = row
 
+                local hangToggle = Instance.new("TextButton")
+                hangToggle.Size = UDim2.new(0, 20, 0, 18)
+                hangToggle.Position = UDim2.new(0, 42, 0.5, -9)
+                hangToggle.BackgroundColor3 = pt.hangOnArrive
+                    and Color3.fromRGB(60, 130, 220)
+                    or Color3.fromRGB(45, 45, 55)
+                hangToggle.BackgroundTransparency = 0.1
+                hangToggle.BorderSizePixel = 0
+                hangToggle.Text = "❄"
+                hangToggle.TextColor3 = pt.hangOnArrive
+                    and Color3.fromRGB(220, 240, 255)
+                    or Color3.fromRGB(90, 90, 110)
+                hangToggle.Font = Enum.Font.GothamBold
+                hangToggle.TextSize = 11
+                hangToggle.AutoButtonColor = false
+                hangToggle.Parent = row
+                Instance.new("UICorner", hangToggle).CornerRadius = UDim.new(0, 4)
+                hangToggle.MouseButton1Click:Connect(function()
+                    pcall(function()
+                        if not S.points[i] then return end
+                        S.points[i].hangOnArrive = not S.points[i].hangOnArrive
+                        renderList(); saveState()
+                        if S.points[i].hangOnArrive then
+                            setStatus(string.format("❄ #%d — зависну после прибытия", i), Color3.fromRGB(100, 180, 255))
+                        else
+                            setStatus(string.format("❄ #%d — обычная точка", i), Color3.fromRGB(120, 120, 140))
+                        end
+                    end)
+                end)
+
                 local coordsLbl = Instance.new("TextLabel")
-                coordsLbl.Size = UDim2.new(1, -154, 0, 16)
-                coordsLbl.Position = UDim2.new(0, 44, 0, 2)
+                coordsLbl.Size = UDim2.new(1, -176, 0, 16)
+                coordsLbl.Position = UDim2.new(0, 66, 0, 2)
                 coordsLbl.BackgroundTransparency = 1
                 coordsLbl.Text = string.format("%.1f, %.1f, %.1f", pt.pos.X, pt.pos.Y, pt.pos.Z)
                 coordsLbl.TextColor3 = Color3.fromRGB(240, 240, 255); coordsLbl.Font = Enum.Font.Code
@@ -1563,6 +1621,7 @@ local function renderList()
                     or string.format("%dms", math.floor(hold * 1000))
 
                 local parts = {}
+                if pt.hangOnArrive then table.insert(parts, "❄") end
                 if pt.key then table.insert(parts, "⚡" .. pt.key.Name .. "(" .. holdStr .. ")") end
                 if (pt.mouseScreen or pt.mouseWorld) and pt.clickType ~= "none" then
                     table.insert(parts, pt.mouseIsUI and "🎯UI" or "🎯")
@@ -1573,8 +1632,8 @@ local function renderList()
                 if #parts == 0 then parts = { "📍 coords only" } end
 
                 local actionLbl = Instance.new("TextLabel")
-                actionLbl.Size = UDim2.new(1, -154, 0, 14)
-                actionLbl.Position = UDim2.new(0, 44, 0, 20)
+                actionLbl.Size = UDim2.new(1, -176, 0, 14)
+                actionLbl.Position = UDim2.new(0, 66, 0, 20)
                 actionLbl.BackgroundTransparency = 1
                 actionLbl.Text = table.concat(parts, "·")
                 actionLbl.TextColor3 = (#parts == 1 and parts[1] == "📍 coords only")
@@ -1595,8 +1654,8 @@ local function renderList()
                     mouseStr = "🎯 none"
                 end
                 local mouseLbl = Instance.new("TextLabel")
-                mouseLbl.Size = UDim2.new(1, -154, 0, 14)
-                mouseLbl.Position = UDim2.new(0, 44, 0, 36)
+                mouseLbl.Size = UDim2.new(1, -176, 0, 14)
+                mouseLbl.Position = UDim2.new(0, 66, 0, 36)
                 mouseLbl.BackgroundTransparency = 1; mouseLbl.Text = mouseStr
                 mouseLbl.TextColor3 = pt.mouseScreen and Color3.fromRGB(140, 220, 255) or Color3.fromRGB(90, 90, 110)
                 mouseLbl.Font = Enum.Font.Code; mouseLbl.TextSize = 9
@@ -1669,9 +1728,16 @@ local function renderList()
                                 task.wait(0.05)
                                 executeAction(ptCopy)
                                 task.wait(S.tourDelay)
-                                if hover and hover.Parent then pcall(function() hover:Destroy() end) end
-                                restoreArrivalCamera()
-                                setStatus(string.format("✓ #%d готово", i), Color3.fromRGB(50, 190, 100))
+                                if ptCopy.hangOnArrive then
+                                    restoreArrivalCamera()
+                                    if hover and hover.Parent then hover.Velocity = Vector3.zero end
+                                    setStatus(string.format("🧊 HANG #%d — TOUR/STOP", i),
+                                        Color3.fromRGB(100, 180, 255))
+                                else
+                                    if hover and hover.Parent then pcall(function() hover:Destroy() end) end
+                                    restoreArrivalCamera()
+                                    setStatus(string.format("✓ #%d готово", i), Color3.fromRGB(50, 190, 100))
+                                end
                             end)
                         end)
                     end)
@@ -1693,6 +1759,9 @@ local function renderList()
     end
 end
 
+local autoBtn = nil
+local hangBtn = nil
+
 local function applyLoadedToUi()
     renderList()
     setBtnToggle(loopBtn, S.autoLoop, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
@@ -1711,13 +1780,21 @@ local function applyLoadedToUi()
     enterToggle.TextColor3 = S.currentEnter and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(175, 175, 195)
     clickTypeBtn.Text = CLICK_LABEL[S.currentClickType] or "Click: Left"
     updateSaveInfo()
+    if autoBtn then
+        setBtnToggle(autoBtn, S.autoLoad, Color3.fromRGB(40, 220, 90), Color3.fromRGB(90, 90, 130),
+            "AUTO: ON", "AUTO: OFF")
+    end
+    if hangBtn then
+        setBtnToggle(hangBtn, S.hangOnArrive, Color3.fromRGB(100, 180, 255), Color3.fromRGB(90, 90, 130),
+            "HANG: ON", "HANG: OFF")
+    end
 end
 
 local cfgPicker = nil
 local renderCfgPicker = nil
 
--- FIX v4.2.1: SAVE — ставим activeConfig ДО saveConfig, чтобы он попал в файл
-local cfgBtnW = (W - 32) / 3
+local cfgBtnW = (W - 32) / 5   -- 5 кнопок: SAVE / LOAD / LIST / AUTO / HANG
+
 local saveCfgBtn = makeBtn(8, 580, cfgBtnW, 24, "💾 SAVE", Color3.fromRGB(50, 130, 90),
     function()
         textBox:ReleaseFocus()
@@ -1737,7 +1814,7 @@ local saveCfgBtn = makeBtn(8, 580, cfgBtnW, 24, "💾 SAVE", Color3.fromRGB(50, 
         end
     end)
 
-local loadCfgBtn = makeBtn(8 + cfgBtnW + 4, 580, cfgBtnW, 24, "📂 LOAD", Color3.fromRGB(80, 100, 160),
+local loadCfgBtn = makeBtn(8 + (cfgBtnW + 4), 580, cfgBtnW, 24, "📂 LOAD", Color3.fromRGB(80, 100, 160),
     function()
         textBox:ReleaseFocus()
         local name = textBox.Text
@@ -1768,6 +1845,33 @@ local configsBtn = makeBtn(8 + (cfgBtnW + 4) * 2, 580, cfgBtnW, 24, "📋 LIST",
         if cfgPicker then
             cfgPicker.Visible = not cfgPicker.Visible
             if cfgPicker.Visible and renderCfgPicker then renderCfgPicker() end
+        end
+    end)
+
+autoBtn = makeBtn(8 + (cfgBtnW + 4) * 3, 580, cfgBtnW, 24, "AUTO: ON", Color3.fromRGB(90, 90, 130),
+    function()
+        textBox:ReleaseFocus()
+        S.autoLoad = not S.autoLoad
+        setBtnToggle(autoBtn, S.autoLoad,
+            Color3.fromRGB(40, 220, 90), Color3.fromRGB(90, 90, 130),
+            "AUTO: ON", "AUTO: OFF")
+        saveState()
+        setStatus("AutoLoad: " .. (S.autoLoad and "ON" or "OFF"),
+            S.autoLoad and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(120, 120, 140))
+    end)
+
+hangBtn = makeBtn(8 + (cfgBtnW + 4) * 4, 580, cfgBtnW, 24, "HANG: OFF", Color3.fromRGB(90, 90, 130),
+    function()
+        textBox:ReleaseFocus()
+        S.hangOnArrive = not S.hangOnArrive
+        setBtnToggle(hangBtn, S.hangOnArrive,
+            Color3.fromRGB(100, 180, 255), Color3.fromRGB(90, 90, 130),
+            "HANG: ON", "HANG: OFF")
+        saveState()
+        if S.hangOnArrive then
+            setStatus("HANG ON — новые точки будут с ❄", Color3.fromRGB(100, 180, 255))
+        else
+            setStatus("HANG OFF — новые точки без ❄", Color3.fromRGB(120, 120, 140))
         end
     end)
 
@@ -2005,6 +2109,7 @@ clearMouseBtn.MouseButton1Click:Connect(function()
     setStatus("🎯 mouse cleared", Color3.fromRGB(255, 140, 40))
 end)
 
+-- COORDS: новая точка получает hangOnArrive = S.hangOnArrive (режим из кнопки HANG)
 coordsBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     local hrp = getRoot()
@@ -2018,11 +2123,14 @@ coordsBtn.MouseButton1Click:Connect(function()
         text = "", enter = false,
         mouseScreen = nil, mouseWorld = nil, mouseIsUI = false,
         clickType = "none",
+        hangOnArrive = S.hangOnArrive == true,
     })
     renderList(); saveState()
-    setStatus(string.format("📍 координата #%d", #S.points), Color3.fromRGB(50, 190, 100))
+    local hangTag = S.hangOnArrive and " ❄" or ""
+    setStatus(string.format("📍 координата #%d%s", #S.points, hangTag), Color3.fromRGB(50, 190, 100))
 end)
 
+-- ADD: новая точка получает hangOnArrive = S.hangOnArrive
 addBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     local hrp = getRoot()
@@ -2038,9 +2146,11 @@ addBtn.MouseButton1Click:Connect(function()
         mouseWorld = S.currentMouseWorld,
         mouseIsUI = S.currentMouseIsUI,
         clickType = S.currentClickType,
+        hangOnArrive = S.hangOnArrive == true,
     })
     renderList(); saveState()
-    setStatus(string.format("＋ добавлено #%d", #S.points), Color3.fromRGB(50, 190, 100))
+    local hangTag = S.hangOnArrive and " ❄" or ""
+    setStatus(string.format("＋ добавлено #%d%s", #S.points, hangTag), Color3.fromRGB(50, 190, 100))
 end)
 
 tourBtn.MouseButton1Click:Connect(function()
@@ -2052,7 +2162,14 @@ stopBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     local didSomething = false
     if S.tourActive then stopTour(); didSomething = true end
-    if S.flyActive then stopFly(); restoreArrivalCamera(); didSomething = true end
+    if S.flyActive then
+        stopFly(); restoreArrivalCamera(); didSomething = true
+    else
+        local hrp = getRoot()
+        if hrp and hrp:FindFirstChild("CoordHUD_Hover") then
+            stopFly(); restoreArrivalCamera(); didSomething = true
+        end
+    end
     if S.autoLoop or S.hopAfterTour then
         S.autoLoop = false
         S.hopAfterTour = false
@@ -2217,9 +2334,24 @@ player.CharacterAdded:Connect(function()
     tryAutoStart()
 end)
 
+--=====================================================================
+-- v4.2.5: старт + автозагрузка активного конфига
+--=====================================================================
 if loadState() then
+    local _savedAutoLoad = S.autoLoad
+    if _savedAutoLoad and S.activeConfig then
+        local okAuto = loadConfig(S.activeConfig)
+        if okAuto then
+            textBox.Text = S.activeConfig
+            dprint("auto-loaded config: " .. S.activeConfig .. " (" .. #S.points .. " pts)")
+        else
+            dprint("auto-load failed for: " .. S.activeConfig)
+        end
+    end
+    S.autoLoad = _savedAutoLoad
     applyLoadedToUi()
-    setStatus("готов · загружено " .. #S.points .. " точек", Color3.fromRGB(50, 190, 100))
+    local cfgTag = S.activeConfig and (" [" .. S.activeConfig .. "]") or ""
+    setStatus("готов · загружено " .. #S.points .. " точек" .. cfgTag, Color3.fromRGB(50, 190, 100))
 else
     renderList()
     updateSaveInfo("new session")
@@ -2231,9 +2363,17 @@ setBtnToggle(loopBtn, S.autoLoop, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60
     "AutoLoop: ON", "AutoLoop: OFF")
 setBtnToggle(hopBtn, S.hopAfterTour, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
     "Hop after tour: ON", "Hop after tour: OFF")
+if autoBtn then
+    setBtnToggle(autoBtn, S.autoLoad, Color3.fromRGB(40, 220, 90), Color3.fromRGB(90, 90, 130),
+        "AUTO: ON", "AUTO: OFF")
+end
+if hangBtn then
+    setBtnToggle(hangBtn, S.hangOnArrive, Color3.fromRGB(100, 180, 255), Color3.fromRGB(90, 90, 130),
+        "HANG: ON", "HANG: OFF")
+end
 
 tryAutoStart()
 
-print("[CoordHUD] PATCH v4.2.1: listConfigNames fixed, SAVE sets activeConfig before write")
+print("[CoordHUD] PATCH v4.2.5: HANG = режим для новых точек, per-point ❄, 50 попыток хопа")
 print("[CoordHUD] server hop filter regions=" .. table.concat(S.preferredRegions, ",")
     .. " strict=" .. tostring(S.strictRegionHop))
