@@ -1,6 +1,6 @@
 --=====================================================================
 -- Multi-Waypoint HUD + Actions (key HOLD + click + text) + Save + Auto-Loop + Server Hop
--- PATCH v3.5: robust server hop (retry API, TeleportInitFailed, better pick, cooldown)
+-- PATCH v3.6: server hop MIN_PLAYERS + сортировка по убыванию (самые населённые первыми)
 --=====================================================================
 
 local Players             = game:GetService("Players")
@@ -747,7 +747,7 @@ do
 end
 
 --=====================================================================
--- QUEUE AUTO-REJOIN (v3.5 — 3 варианта queue_on_teleport + предупреждения)
+-- QUEUE AUTO-REJOIN
 --=====================================================================
 local function queueAutoRejoin()
     if not S.autoLoop then return end
@@ -781,11 +781,12 @@ local function queueAutoRejoin()
 end
 
 --=====================================================================
--- SERVER HOP (v3.5 — retry API, TeleportInitFailed, сортировка, cooldown)
+-- SERVER HOP (v3.6 — MIN_PLAYERS + сортировка по убыванию)
 --=====================================================================
 local function serverHop()
     local placeId = game.PlaceId
     local curJobId = game.JobId
+    local MIN_PLAYERS = 5   -- минимум игроков на сервере (не заходить на маленькие)
     dprint("=== server hop START, placeId=" .. tostring(placeId) .. " curJob=" .. curJobId)
 
     local failed, failReason, conn = false, nil, nil
@@ -833,17 +834,37 @@ local function serverHop()
             dprint("attempt " .. attempt .. ": rate limited, wait 3s")
             task.wait(3)
         elseif data then
+            -- 1) Серверы с >= MIN_PLAYERS игроков
             local servers = {}
             for _, srv in ipairs(data.data) do
                 if type(srv) == "table" and type(srv.id) == "string"
                    and srv.id ~= curJobId
                    and type(srv.playing) == "number"
                    and type(srv.maxPlayers) == "number"
-                   and srv.playing < srv.maxPlayers - 1 then
+                   and srv.playing < srv.maxPlayers - 1
+                   and srv.playing >= MIN_PLAYERS then
                     table.insert(servers, srv)
                 end
             end
-            table.sort(servers, function(a, b) return a.playing < b.playing end)
+
+            -- 2) Если не нашли — fallback на любые (кроме полных)
+            if #servers == 0 then
+                dprint("attempt " .. attempt .. ": no servers with >=" .. MIN_PLAYERS
+                    .. " players, fallback to any")
+                for _, srv in ipairs(data.data) do
+                    if type(srv) == "table" and type(srv.id) == "string"
+                       and srv.id ~= curJobId
+                       and type(srv.playing) == "number"
+                       and type(srv.maxPlayers) == "number"
+                       and srv.playing < srv.maxPlayers - 1 then
+                        table.insert(servers, srv)
+                    end
+                end
+            end
+
+            -- 3) Сортируем по УБЫВАНИЮ: самые населённые первыми
+            table.sort(servers, function(a, b) return a.playing > b.playing end)
+
             if #servers > 0 then
                 local pool = math.min(#servers, 5)
                 serverToJoin = servers[math.random(1, pool)]
@@ -1396,7 +1417,6 @@ local function stopTour()
     restoreArrivalCamera()
 end
 
--- [v3.5] onTourSuccess с правильным порядком и предупреждениями
 local function onTourSuccess()
     local n = #S.points
     setStatus(string.format("✓ тур завершён (%d точек)", n), Color3.fromRGB(50, 190, 100))
@@ -1791,4 +1811,4 @@ end
 updateMouseInfo()
 tryAutoStart()
 
-print("[CoordHUD] PATCH v3.5: robust server hop · retry API · TeleportInitFailed · cooldown")
+print("[CoordHUD] PATCH v3.6: server hop MIN_PLAYERS + сортировка по убыванию")
