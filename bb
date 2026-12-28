@@ -1,6 +1,7 @@
 --=====================================================================
--- Multi-Waypoint HUD + Actions (key HOLD + click + text) + Save + Auto-Loop + Server Hop
--- PATCH v3.6: server hop MIN_PLAYERS + сортировка по убыванию (самые населённые первыми)
+-- Multi-Waypoint HUD + Save + Auto-Loop + Server Hop
+-- PATCH v4.2: server hop с фильтром по региону (DE / NL / FR)
+--             через apis.rovalra.com (по jobId), кеш, 5 попыток
 --=====================================================================
 
 local Players             = game:GetService("Players")
@@ -16,16 +17,28 @@ local playerGui = player:WaitForChild("PlayerGui")
 local old = playerGui:FindFirstChild("CoordHUD")
 if old then old:Destroy() end
 
-local STATE_FILE  = "coordhud_state.json"
-local SCRIPT_FILE = "coordhud_script.lua"
+local STATE_FILE    = "coordhud_state.json"
+local SCRIPT_FILE   = "coordhud_script.lua"
+local CONFIG_PREFIX = "coordhud_cfg_"
 
 local gui
 
---=====================================================================
--- STATE
---=====================================================================
 local HOLD_CYCLE = { 0.05, 0.15, 0.3, 0.5, 1.0, 2.0, 5.0 }
 local HOLD_LABEL = { "50ms", "150ms", "0.3s", "0.5s", "1s", "2s", "5s" }
+local CLICK_CYCLE = { "left", "right", "double", "none" }
+local CLICK_LABEL = {
+    left   = "Click: Left",
+    right  = "Click: Right",
+    double = "Click: Double",
+    none   = "Click: None",
+}
+
+--=====================================================================
+-- v4.2: настройки региона сервер-хопа
+--=====================================================================
+local PREFERRED_REGIONS_DEFAULT = { "DE", "NL", "FR" }  -- Германия, Нидерланды, Франция
+local STRICT_REGION_HOP_DEFAULT = true                  -- false = fallback на любой сервер
+local REGION_API                = "https://apis.rovalra.com/v1/servers/details"
 
 local S = {
     points = {},
@@ -62,6 +75,9 @@ local S = {
     _hudWasEnabledBeforeClick = nil,
     _lastAbsX = 0,
     _lastAbsY = 0,
+    activeConfig = nil,
+    preferredRegions = { "DE", "NL", "FR" },  -- v4.2
+    strictRegionHop  = STRICT_REGION_HOP_DEFAULT,  -- v4.2
 }
 
 local function getRoot()
@@ -80,9 +96,6 @@ local function getGuiInset()
     return inset
 end
 
---=====================================================================
--- CFrame <-> Table
---=====================================================================
 local function cfToTable(cf)
     if not cf then return nil end
     local x,y,z, r00,r01,r02, r10,r11,r12, r20,r21,r22 = cf:GetComponents()
@@ -98,9 +111,6 @@ local function tableToCF(t)
     return nil
 end
 
---=====================================================================
--- КЛАВИАТУРА
---=====================================================================
 local charShiftMap = {
     ["!"]="1", ["@"]="2", ["#"]="3", ["$"]="4", ["%"]="5",
     ["^"]="6", ["&"]="7", ["*"]="8", ["("]="9", [")"]="0",
@@ -171,9 +181,6 @@ local function typeString(text)
     end
 end
 
---=====================================================================
--- GUI LOOKUP
---=====================================================================
 local function findTextBoxAtScreen(absX, absY)
     local found = nil
     pcall(function()
@@ -279,7 +286,7 @@ local function findAnyTextBox(absX, absY)
             end
         end
     end
-    if best then return best, "nearest(" .. math.floor(bestDist) .. "px)" end
+    if best then return best, "nearest" end
     for _, b in ipairs(boxes) do
         if b.editable then return b.obj, "any_editable" end
     end
@@ -292,19 +299,15 @@ local function setTextBoxValue(tb, value)
         if not tb:IsFocused() then tb:CaptureFocus() end
     end)
     task.wait(0.04)
-
     pcall(function() tb.Text = value end)
     task.wait(0.05)
     local actual = ""
     pcall(function() actual = tb.Text end)
     if actual == value then
-        dprint("setText: direct OK")
         task.wait(0.02)
         pcall(function() tb:ReleaseFocus() end)
         return true, "direct"
     end
-
-    dprint("setText: direct failed (got: '" .. tostring(actual) .. "'), try append")
     pcall(function() tb.Text = "" end)
     task.wait(0.03)
     for i = 1, #value do
@@ -315,30 +318,23 @@ local function setTextBoxValue(tb, value)
     task.wait(0.05)
     pcall(function() actual = tb.Text end)
     if actual == value then
-        dprint("setText: append OK")
         pcall(function() tb:ReleaseFocus() end)
         return true, "append"
     end
-
-    dprint("setText: append failed (got: '" .. tostring(actual) .. "'), try VIM")
     pcall(function() tb:CaptureFocus() end)
     task.wait(0.05)
     typeString(value)
     task.wait(0.1)
     pcall(function() actual = tb.Text end)
     pcall(function() tb:ReleaseFocus() end)
-    return actual == value, "vim(got:'" .. tostring(actual) .. "')"
+    return actual == value, "vim"
 end
 
---=====================================================================
--- MOUSE CAPTURE
---=====================================================================
 local function captureMouseAtCursor()
     local loc = UserInputService:GetMouseLocation()
     local inset = getGuiInset()
     local vp = Vector2.new(loc.X - inset.X, loc.Y - inset.Y)
     local isUI = hasGuiAtScreen(loc.X, loc.Y)
-
     local world = nil
     if not isUI then
         local cam = workspace.CurrentCamera
@@ -361,9 +357,6 @@ local function captureMouseAtCursor()
     return vp, world, isUI
 end
 
---=====================================================================
--- CLICK
---=====================================================================
 local function resolveClickPos(pt)
     if pt.mouseScreen then return pt.mouseScreen end
     if pt.mouseWorld then
@@ -384,16 +377,12 @@ local function tryMoveCursor(x, y)
     if not ok then return false end
     task.wait(0.03)
     local m = player:GetMouse()
-    if math.abs(m.X - x) <= 4 and math.abs(m.Y - y) <= 4 then
-        return true
-    end
+    if math.abs(m.X - x) <= 4 and math.abs(m.Y - y) <= 4 then return true end
     local inset = getGuiInset()
     pcall(function() mousemoveabs(x + inset.X, y + inset.Y) end)
     task.wait(0.03)
     local m2 = player:GetMouse()
-    if math.abs(m2.X - x) <= 4 and math.abs(m2.Y - y) <= 4 then
-        return true
-    end
+    if math.abs(m2.X - x) <= 4 and math.abs(m2.Y - y) <= 4 then return true end
     return false
 end
 
@@ -421,33 +410,24 @@ end
 local function executeClick(pt)
     if not pt.clickType or pt.clickType == "none" then return nil end
     local pos = resolveClickPos(pt)
-    if not pos then
-        dprint("click skipped: no pos")
-        return nil
-    end
-
+    if not pos then return nil end
     local x = math.floor(pos.X)
     local y = math.floor(pos.Y)
     local inset = getGuiInset()
     local absX = math.floor(x + inset.X)
     local absY = math.floor(y + inset.Y)
-
     S._lastAbsX = absX
     S._lastAbsY = absY
-
     if gui then
         S._hudWasEnabledBeforeClick = gui.Enabled
         gui.Enabled = false
     end
     task.wait(0.05)
-
-    local cursorOk = tryMoveCursor(x, y)
+    tryMoveCursor(x, y)
     local targetTextBox = findTextBoxAtScreen(absX, absY)
-
     local isRight = pt.clickType == "right"
     local clicks = (pt.clickType == "double") and 2 or 1
     local btn = isRight and 2 or 1
-
     for i = 1, clicks do
         pcall(function()
             VirtualInputManager:SendMouseButtonEvent(x, y, btn, true, game, 0)
@@ -458,38 +438,22 @@ local function executeClick(pt)
         end)
         if clicks > 1 then task.wait(0.08) end
     end
-
     task.wait(0.05)
-
     if targetTextBox and not isRight then
         local focused = false
         pcall(function() focused = targetTextBox:IsFocused() end)
         if not focused then
             pcall(function() targetTextBox:CaptureFocus() end)
-            dprint("TextBox CaptureFocus fallback")
         end
     end
-
     if not targetTextBox then
         task.wait(0.03)
         targetTextBox = getFocusedTextBox()
-        if targetTextBox then
-            dprint("found focused TextBox after click: " .. (targetTextBox.Name or "?"))
-        end
     end
-
     task.wait(0.05)
-
-    dprint(string.format("click vp=(%d,%d) abs=(%d,%d) cursorOk=%s type=%s box=%s",
-        x, y, absX, absY, tostring(cursorOk), pt.clickType,
-        targetTextBox and (targetTextBox.Name or "yes") or "no"))
-
     return targetTextBox
 end
 
---=====================================================================
--- ARRIVAL VIEW
---=====================================================================
 local function applyArrivalView(pt, cur)
     if not cur then return end
     local cam = workspace.CurrentCamera
@@ -518,59 +482,34 @@ local function restoreArrivalCamera()
     end
 end
 
---=====================================================================
--- EXECUTE ACTION
---=====================================================================
 local function executeAction(pt)
     if pt.key then
-        dprint("key", pt.key.Name, "hold=" .. (pt.keyHold or 0.05) .. "s")
         pressKey(pt.key, pt.keyHold or 0.05)
         task.wait(S.keyDelay)
     end
-
     local textBoxRef = nil
     if pt.clickType and pt.clickType ~= "none" and (pt.mouseScreen or pt.mouseWorld) then
         textBoxRef = executeClick(pt)
         task.wait(S.clickDelay)
     end
-
     if pt.text and #pt.text > 0 then
         local absX = S._lastAbsX or 0
         local absY = S._lastAbsY or 0
-
         local tb = textBoxRef
-        local method = tb and "click_ref" or nil
         if not tb then
             local deadline = os.clock() + 1.0
             while os.clock() < deadline and not tb do
                 task.wait(0.06)
-                tb, method = findAnyTextBox(absX, absY)
+                tb = findAnyTextBox(absX, absY)
             end
         end
-
-        local boxes = listVisibleTextBoxes()
-        dprint("visible TextBoxes:", #boxes)
-        for i, b in ipairs(boxes) do
-            dprint(string.format("  [%d] name='%s' pos=(%d,%d) size=(%d,%d) focus=%s editable=%s",
-                i, tostring(b.name),
-                b.pos and math.floor(b.pos.X) or -1,
-                b.pos and math.floor(b.pos.Y) or -1,
-                b.size and math.floor(b.size.X) or -1,
-                b.size and math.floor(b.size.Y) or -1,
-                tostring(b.focused), tostring(b.editable)))
-        end
-
         if tb then
-            local ok, how = setTextBoxValue(tb, pt.text)
-            dprint(string.format("text set: ok=%s how=%s tb='%s' method=%s",
-                tostring(ok), tostring(how), tostring(tb.Name or "?"), tostring(method)))
+            setTextBoxValue(tb, pt.text)
         else
-            dprint("no TextBox found after 1.0s poll, fallback VIM typing")
             typeString(pt.text)
             task.wait(0.1)
         end
     end
-
     if pt.enter and pt.text and #pt.text > 0 then
         if textBoxRef then
             pcall(function() textBoxRef:CaptureFocus() end)
@@ -579,16 +518,12 @@ local function executeAction(pt)
         fireReturnKey()
         task.wait(0.08)
     end
-
     if gui and S._hudWasEnabledBeforeClick ~= nil then
         gui.Enabled = S._hudWasEnabledBeforeClick
         S._hudWasEnabledBeforeClick = nil
     end
 end
 
---=====================================================================
--- FLIGHT
---=====================================================================
 local function stopFly()
     S.flyActive = false; S.flyTarget = nil; S.flyTargetCF = nil; S.flyOnArrive = nil
     if S.bv then pcall(function() S.bv:Destroy() end); S.bv = nil end
@@ -628,18 +563,17 @@ local function startFly(targetPos, targetCF, onArrive)
     return true
 end
 
---=====================================================================
--- SAVE / LOAD
---=====================================================================
 local function canSave()
     return type(writefile) == "function" and type(isfile) == "function" and type(readfile) == "function"
 end
 
-local function saveState()
-    if not canSave() then return false end
+local function buildStateTable()
     local data = {
         autoLoop = S.autoLoop,
         hopAfterTour = S.hopAfterTour,
+        activeConfig = S.activeConfig,
+        preferredRegions = S.preferredRegions,
+        strictRegionHop = S.strictRegionHop,
         currentKeyName = S.currentKey and S.currentKey.Name or nil,
         currentKeyHold = S.currentKeyHold,
         currentEnter = S.currentEnter,
@@ -665,20 +599,11 @@ local function saveState()
             clickType = pt.clickType or "left",
         })
     end
-    local ok, encoded = pcall(function() return HttpService:JSONEncode(data) end)
-    if not ok or not encoded then return false end
-    local ok2 = pcall(writefile, STATE_FILE, encoded)
-    return ok2
+    return data
 end
 
-local function loadState()
-    if not canSave() then return false end
-    if not isfile(STATE_FILE) then return false end
-    local ok, raw = pcall(readfile, STATE_FILE)
-    if not ok or type(raw) ~= "string" or #raw == 0 then return false end
-    local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
-    if not ok2 or type(data) ~= "table" then return false end
-
+local function applyStateTable(data)
+    if type(data) ~= "table" then return false end
     S.points = {}
     if type(data.points) == "table" then
         for _, p in ipairs(data.points) do
@@ -712,9 +637,26 @@ local function loadState()
             end
         end
     end
-
     S.autoLoop = data.autoLoop == true
     S.hopAfterTour = data.hopAfterTour == true
+    if type(data.activeConfig) == "string" and canSave() then
+        local cfgFile = CONFIG_PREFIX .. (data.activeConfig:gsub("[^%w_%-]", "")) .. ".json"
+        if isfile(cfgFile) then
+            S.activeConfig = data.activeConfig
+        else
+            S.activeConfig = nil
+        end
+    else
+        S.activeConfig = nil
+    end
+    if type(data.preferredRegions) == "table" then
+        local regs = {}
+        for _, r in ipairs(data.preferredRegions) do
+            if type(r) == "string" then table.insert(regs, r:upper()) end
+        end
+        if #regs > 0 then S.preferredRegions = regs end
+    end
+    if data.strictRegionHop ~= nil then S.strictRegionHop = data.strictRegionHop == true end
     if type(data.currentKeyName) == "string" then
         local kc = Enum.KeyCode[data.currentKeyName]
         if kc then S.currentKey = kc end
@@ -722,13 +664,104 @@ local function loadState()
     if type(data.currentKeyHold) == "number" then S.currentKeyHold = data.currentKeyHold end
     if data.currentEnter ~= nil then S.currentEnter = data.currentEnter == true end
     if type(data.currentClickType) == "string" then S.currentClickType = data.currentClickType end
-    dprint("state loaded:", #S.points, "points, autoLoop=", S.autoLoop, "hop=", S.hopAfterTour)
     return true
 end
 
---=====================================================================
--- SELF-SOURCE SAVE
---=====================================================================
+local function saveStateToFile(filename)
+    if not canSave() then return false end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(buildStateTable()) end)
+    if not ok or not encoded then return false end
+    local okW = pcall(writefile, filename, encoded)
+    return okW, encoded
+end
+
+local function loadStateFromFile(filename)
+    if not canSave() then return false end
+    if not isfile(filename) then return false end
+    local ok, raw = pcall(readfile, filename)
+    if not ok or type(raw) ~= "string" or #raw == 0 then return false end
+    local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok2 or type(data) ~= "table" then return false end
+    applyStateTable(data)
+    return true, raw
+end
+
+local saveState = function()
+    return saveStateToFile(STATE_FILE)
+end
+local function loadState() return loadStateFromFile(STATE_FILE) end
+
+local function sanitizeConfigName(name)
+    name = (name or ""):gsub("[^%w_%-]", "")
+    if name == "" then name = "default" end
+    return name
+end
+
+local function getConfigFile(name)
+    return CONFIG_PREFIX .. sanitizeConfigName(name) .. ".json"
+end
+
+local function listConfigNames()
+    if type(listfiles) ~= "function" then return nil end
+    local out = {}
+    pcall(function()
+        local files = listfiles()
+        if type(files) ~= "table" then return end
+        for _, f in ipairs(files) do
+            local n = f:match("^" .. CONFIG_PREFIX .. "(.+)%.json$")
+            if n then
+                local skip = false
+                if type(readfile) == "function" then
+                    local ok, content = pcall(readfile, f)
+                    if ok and type(content) == "string" and #content < 3 then
+                        skip = true
+                    end
+                end
+                if not skip then table.insert(out, n) end
+            end
+        end
+    end)
+    return out
+end
+
+local function saveConfig(name, copyClipboard)
+    local filename = getConfigFile(name)
+    local ok, encoded = saveStateToFile(filename)
+    if not ok then return false, filename end
+    pcall(writefile, STATE_FILE, encoded)
+    if copyClipboard and type(setclipboard) == "function" then
+        pcall(setclipboard, encoded)
+    end
+    return true, filename
+end
+
+local function deleteConfigFile(name)
+    local file = getConfigFile(name)
+    if type(delfile) == "function" then
+        pcall(delfile, file)
+    else
+        pcall(writefile, file, "{}")
+    end
+end
+
+local function loadConfig(name)
+    local filename = getConfigFile(name)
+    local ok, raw = loadStateFromFile(filename)
+    if not ok then return false, filename end
+    if type(raw) == "string" and raw ~= "" then
+        pcall(writefile, STATE_FILE, raw)
+    end
+    return true, filename
+end
+
+saveState = function()
+    if S.activeConfig then
+        saveConfig(S.activeConfig, false)
+    else
+        saveStateToFile(STATE_FILE)
+    end
+end
+
 do
     pcall(function()
         local info = debug and debug.getinfo and debug.getinfo(1, "s")
@@ -742,52 +775,75 @@ do
     end)
     if S.selfSource and type(writefile) == "function" then
         pcall(writefile, SCRIPT_FILE, S.selfSource)
-        dprint("self-source saved to", SCRIPT_FILE)
     end
 end
 
---=====================================================================
--- QUEUE AUTO-REJOIN
---=====================================================================
 local function queueAutoRejoin()
     if not S.autoLoop then return end
-
-    if type(isfile) ~= "function" or not isfile(SCRIPT_FILE) then
-        dprint("auto-rejoin: script file '" .. SCRIPT_FILE .. "' missing")
-        return false
-    end
-
+    if type(isfile) ~= "function" or not isfile(SCRIPT_FILE) then return false end
     local stub = 'local ok, f = pcall(function() return loadstring(readfile("'
         .. SCRIPT_FILE .. '")) end) if ok and f then pcall(f) end'
-
     local queued = false
     if syn and type(syn.queue_on_teleport) == "function" then
         local ok = pcall(syn.queue_on_teleport, stub)
-        if ok then queued = true; dprint("queued via syn.queue_on_teleport") end
+        if ok then queued = true end
     end
     if not queued and type(queue_on_teleport) == "function" then
         local ok = pcall(queue_on_teleport, stub)
-        if ok then queued = true; dprint("queued via queue_on_teleport") end
+        if ok then queued = true end
     end
     if not queued and type(queueteleport) == "function" then
         local ok = pcall(queueteleport, stub)
-        if ok then queued = true; dprint("queued via queueteleport") end
-    end
-
-    if not queued then
-        dprint("queue_on_teleport unavailable on this executor")
+        if ok then queued = true end
     end
     return queued
 end
 
 --=====================================================================
--- SERVER HOP (v3.6 — MIN_PLAYERS + сортировка по убыванию)
+-- v4.2: REGION DETECTION
+--=====================================================================
+local function fetchServerRegion(jobId)
+    if type(game.HttpGet) ~= "function" or not jobId then return nil end
+    local url = REGION_API .. "?jobId=" .. tostring(jobId)
+    local ok, resp = pcall(function() return game:HttpGet(url) end)
+    if not ok or type(resp) ~= "string" or #resp < 5 then return nil end
+    local ok2, data = pcall(function() return HttpService:JSONDecode(resp) end)
+    if not ok2 or type(data) ~= "table" then return nil end
+
+    local loc = data.location
+    if type(loc) == "table" and type(loc.country) == "string" then
+        local c = loc.country:lower()
+        if c:find("germany")     then return "DE" end
+        if c:find("netherlands") then return "NL" end
+        if c:find("france")      then return "FR" end
+        if c:find("united kingdom") or c:find("uk") then return "GB" end
+        if c:find("united states")  then return "US" end
+        if c:find("sweden")      then return "SE" end
+        if c:find("ireland")     then return "IE" end
+        if c:find("finland")     then return "FI" end
+        if c:find("poland")      then return "PL" end
+        return loc.country
+    end
+
+    if type(data.country) == "string" then
+        return data.country:upper()
+    end
+    return nil
+end
+
+--=====================================================================
+-- SERVER HOP with region filter
 --=====================================================================
 local function serverHop()
     local placeId = game.PlaceId
     local curJobId = game.JobId
-    local MIN_PLAYERS = 5   -- минимум игроков на сервере (не заходить на маленькие)
-    dprint("=== server hop START, placeId=" .. tostring(placeId) .. " curJob=" .. curJobId)
+    local MIN_PLAYERS = 5
+    local PREFERRED = S.preferredRegions or { "DE", "NL", "FR" }
+    local STRICT = S.strictRegionHop == true
+
+    dprint("=== server hop START, placeId=" .. tostring(placeId)
+        .. " preferred=" .. table.concat(PREFERRED, ",")
+        .. " strict=" .. tostring(STRICT))
 
     local failed, failReason, conn = false, nil, nil
     pcall(function()
@@ -807,34 +863,26 @@ local function serverHop()
         local url = "https://games.roblox.com/v1/games/" .. placeId
             .. "/servers/Public?sortOrder=Asc&limit=100&_=" .. tostring(math.random(100000, 999999))
         local ok, resp = pcall(function() return game:HttpGet(url) end)
-        if not ok or type(resp) ~= "string" or #resp == 0 then
-            dprint("fetchServerList: httpGet failed")
-            return nil
-        end
-        if resp:find("TooManyRequests", 1, true) then
-            dprint("fetchServerList: rate limited")
-            return "rate"
-        end
-        if resp:sub(1, 1) ~= "{" then
-            dprint("fetchServerList: not JSON: " .. resp:sub(1, 60))
-            return nil
-        end
+        if not ok or type(resp) ~= "string" or #resp == 0 then return nil end
+        if resp:find("TooManyRequests", 1, true) then return "rate" end
+        if resp:sub(1, 1) ~= "{" then return nil end
         local ok2, data = pcall(function() return HttpService:JSONDecode(resp) end)
         if ok2 and type(data) == "table" and type(data.data) == "table" then
             return data
         end
-        dprint("fetchServerList: jsonDecode failed")
         return nil
     end
 
     local serverToJoin = nil
-    for attempt = 1, 3 do
+    local regionCache = {}
+    local totalAttempts = STRICT and 5 or 3
+
+    for attempt = 1, totalAttempts do
         local data = fetchServerList()
         if data == "rate" then
             dprint("attempt " .. attempt .. ": rate limited, wait 3s")
             task.wait(3)
         elseif data then
-            -- 1) Серверы с >= MIN_PLAYERS игроков
             local servers = {}
             for _, srv in ipairs(data.data) do
                 if type(srv) == "table" and type(srv.id) == "string"
@@ -847,10 +895,8 @@ local function serverHop()
                 end
             end
 
-            -- 2) Если не нашли — fallback на любые (кроме полных)
             if #servers == 0 then
-                dprint("attempt " .. attempt .. ": no servers with >=" .. MIN_PLAYERS
-                    .. " players, fallback to any")
+                dprint("attempt " .. attempt .. ": no >=" .. MIN_PLAYERS .. ", fallback to any")
                 for _, srv in ipairs(data.data) do
                     if type(srv) == "table" and type(srv.id) == "string"
                        and srv.id ~= curJobId
@@ -862,20 +908,46 @@ local function serverHop()
                 end
             end
 
-            -- 3) Сортируем по УБЫВАНИЮ: самые населённые первыми
             table.sort(servers, function(a, b) return a.playing > b.playing end)
 
-            if #servers > 0 then
+            -- фильтр по региону
+            local filtered = {}
+            local scanned = 0
+            for _, srv in ipairs(servers) do
+                scanned += 1
+                if scanned > 60 then break end  -- защита от долгого сканирования
+                local reg = regionCache[srv.id]
+                if reg == nil then
+                    reg = fetchServerRegion(srv.id) or false
+                    regionCache[srv.id] = reg
+                end
+                if reg and reg ~= false and table.find(PREFERRED, reg) then
+                    table.insert(filtered, srv)
+                    dprint("  ✓ " .. srv.id .. " region=" .. tostring(reg)
+                        .. " playing=" .. srv.playing)
+                elseif reg and reg ~= false then
+                    dprint("  ✗ " .. srv.id .. " region=" .. tostring(reg))
+                end
+            end
+
+            if #filtered > 0 then
+                local pool = math.min(#filtered, 5)
+                serverToJoin = filtered[math.random(1, pool)]
+                dprint("attempt " .. attempt .. ": picked " .. serverToJoin.id
+                    .. " (" .. serverToJoin.playing .. "/" .. serverToJoin.maxPlayers
+                    .. ") region=" .. tostring(regionCache[serverToJoin.id]))
+                break
+            elseif not STRICT and #servers > 0 then
                 local pool = math.min(#servers, 5)
                 serverToJoin = servers[math.random(1, pool)]
-                dprint("attempt " .. attempt .. ": found " .. #servers .. " servers, pick "
-                    .. serverToJoin.id .. " (" .. serverToJoin.playing .. "/" .. serverToJoin.maxPlayers .. ")")
+                dprint("attempt " .. attempt .. ": strict=false fallback -> "
+                    .. serverToJoin.id .. " region=" .. tostring(regionCache[serverToJoin.id]))
                 break
             else
-                dprint("attempt " .. attempt .. ": no available servers in list")
+                dprint("attempt " .. attempt .. ": no servers in preferred regions")
             end
         end
-        if attempt < 3 then task.wait(1.5) end
+        if attempt < totalAttempts then task.wait(1.5) end
     end
 
     local function tryTeleport(actionName, doCall)
@@ -899,7 +971,6 @@ local function serverHop()
                 return false
             end
         end
-        dprint(actionName .. ": no failure signal, assume success")
         return true
     end
 
@@ -922,10 +993,11 @@ end
 --=====================================================================
 -- GUI
 --=====================================================================
-local W, H = 420, 580
+local W, H = 420, 640
 
 gui = Instance.new("ScreenGui")
-gui.Name = "CoordHUD"; gui.ResetOnSpawn = false
+gui.Name = "CoordHUD"
+gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = playerGui
 
@@ -1016,7 +1088,7 @@ textBox.Size = UDim2.new(0, W - 8 - 156 - 8, 0, 26)
 textBox.Position = UDim2.new(0, 156, 0, 88)
 textBox.BackgroundColor3 = Color3.fromRGB(28, 28, 40)
 textBox.BackgroundTransparency = 0.1; textBox.BorderSizePixel = 0
-textBox.Text = ""; textBox.PlaceholderText = "текст для ввода"
+textBox.Text = ""; textBox.PlaceholderText = "текст / имя конфига"
 textBox.TextColor3 = Color3.fromRGB(240, 240, 255)
 textBox.PlaceholderColor3 = Color3.fromRGB(120, 120, 140)
 textBox.Font = Enum.Font.Code; textBox.TextSize = 11
@@ -1078,64 +1150,6 @@ clearMouseBtn.AutoButtonColor = false
 clearMouseBtn.Parent = frame
 Instance.new("UICorner", clearMouseBtn).CornerRadius = UDim.new(0, 5)
 
-local function updateMouseInfo()
-    if not S.currentMouseScreen then
-        mouseInfo.Text = "🎯 not picked · " .. S.currentClickType
-        mouseInfo.TextColor3 = Color3.fromRGB(120, 120, 140)
-    else
-        local s = S.currentMouseScreen
-        local tag = S.currentMouseIsUI and " [UI]" or (S.currentMouseWorld and " [3D]" or "")
-        mouseInfo.Text = string.format("🎯(%d,%d)%s · %s",
-            math.floor(s.X), math.floor(s.Y), tag, S.currentClickType)
-        mouseInfo.TextColor3 = Color3.fromRGB(255, 175, 65)
-    end
-end
-
-local function makeBtn(xPos, yPos, w, h, text, color, onClick)
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, w, 0, h)
-    btn.Position = UDim2.new(0, xPos, 0, yPos)
-    btn.BackgroundColor3 = color; btn.BackgroundTransparency = 0.1
-    btn.BorderSizePixel = 0; btn.Text = text
-    btn.TextColor3 = Color3.fromRGB(250, 250, 255)
-    btn.Font = Enum.Font.GothamBold; btn.TextSize = 10
-    btn.AutoButtonColor = false; btn.Parent = frame
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-    local base = color
-    btn.MouseEnter:Connect(function()
-        btn.BackgroundColor3 = base:Lerp(Color3.new(1,1,1), 0.2)
-    end)
-    btn.MouseLeave:Connect(function() btn.BackgroundColor3 = base end)
-    if onClick then btn.MouseButton1Click:Connect(onClick) end
-    return btn
-end
-
-local loopBtn = makeBtn(8, 172, (W - 16)/2 - 2, 26, "☐ AutoLoop (re-tour on join)",
-    Color3.fromRGB(60, 90, 130), function()
-        textBox:ReleaseFocus()
-        S.autoLoop = not S.autoLoop
-        loopBtn.Text = (S.autoLoop and "☑" or "☐") .. " AutoLoop (re-tour on join)"
-        loopBtn.BackgroundColor3 = S.autoLoop and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(60, 90, 130)
-        saveState()
-    end)
-
-local hopBtn = makeBtn((W - 16)/2 + 10, 172, (W - 16)/2 - 2, 26, "☐ Hop after tour",
-    Color3.fromRGB(60, 90, 130), function()
-        textBox:ReleaseFocus()
-        S.hopAfterTour = not S.hopAfterTour
-        hopBtn.Text = (S.hopAfterTour and "☑" or "☐") .. " Hop after tour"
-        hopBtn.BackgroundColor3 = S.hopAfterTour and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(60, 90, 130)
-        saveState()
-    end)
-
-local btnY = 204
-local btnW = (W - 48) / 5
-local coordsBtn = makeBtn(8,            btnY, btnW, 30, "📍 COORDS", Color3.fromRGB(200, 160, 50))
-local addBtn    = makeBtn(16 + btnW,    btnY, btnW, 30, "＋ ADD",   Color3.fromRGB(50, 190, 100))
-local tourBtn   = makeBtn(24 + btnW*2,  btnY, btnW, 30, "▶ TOUR",  Color3.fromRGB(0, 140, 200))
-local stopBtn   = makeBtn(32 + btnW*3,  btnY, btnW, 30, "⏹ STOP",  Color3.fromRGB(145, 65, 65))
-local clearBtn  = makeBtn(40 + btnW*4,  btnY, btnW, 30, "🗑 CLEAR", Color3.fromRGB(110, 45, 110))
-
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, -16, 0, 16)
 status.Position = UDim2.new(0, 8, 0, 240)
@@ -1147,8 +1161,11 @@ status.TextXAlignment = Enum.TextXAlignment.Left
 status.Parent = frame
 
 local function setStatus(t, col)
-    status.Text = t or ""
-    status.TextColor3 = col or Color3.fromRGB(175, 175, 195)
+    if not status then return end
+    pcall(function()
+        status.Text = t or ""
+        status.TextColor3 = col or Color3.fromRGB(175, 175, 195)
+    end)
 end
 
 local saveInfo = Instance.new("TextLabel")
@@ -1162,289 +1179,140 @@ saveInfo.TextXAlignment = Enum.TextXAlignment.Left
 saveInfo.Parent = frame
 
 local function updateSaveInfo(extraText)
-    if canSave() then
-        saveInfo.Text = "💾 auto-save: " .. STATE_FILE
-            .. (extraText and ("  ·  " .. extraText) or "")
-        saveInfo.TextColor3 = Color3.fromRGB(50, 190, 100)
-    else
-        saveInfo.Text = "⚠ save unavailable"
-        saveInfo.TextColor3 = Color3.fromRGB(255, 175, 65)
-    end
-end
-
-local scrollList = Instance.new("ScrollingFrame")
-scrollList.Size = UDim2.new(1, -16, 1, -276)
-scrollList.Position = UDim2.new(0, 8, 0, 278)
-scrollList.BackgroundColor3 = Color3.fromRGB(24, 24, 32)
-scrollList.BackgroundTransparency = 0.3; scrollList.BorderSizePixel = 0
-scrollList.ScrollBarThickness = 5
-scrollList.ScrollBarImageColor3 = Color3.fromRGB(0, 195, 255)
-scrollList.AutomaticCanvasSize = Enum.AutomaticSize.Y
-scrollList.CanvasSize = UDim2.new(0, 0, 0, 0)
-scrollList.Parent = frame
-Instance.new("UICorner", scrollList).CornerRadius = UDim.new(0, 6)
-
-local listLayout = Instance.new("UIListLayout")
-listLayout.Padding = UDim.new(0, 3)
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-listLayout.Parent = scrollList
-
-local listPad = Instance.new("UIPadding")
-listPad.PaddingLeft = UDim.new(0, 4); listPad.PaddingRight = UDim.new(0, 4)
-listPad.PaddingTop = UDim.new(0, 4); listPad.PaddingBottom = UDim.new(0, 4)
-listPad.Parent = scrollList
-
---=====================================================================
--- LIST RENDER
---=====================================================================
-local function renderList()
-    for _, c in ipairs(scrollList:GetChildren()) do
-        if c:IsA("Frame") then c:Destroy() end
-    end
-    for i, pt in ipairs(S.points) do
-        local row = Instance.new("Frame")
-        row.Size = UDim2.new(1, 0, 0, 56)
-        row.LayoutOrder = i
-        row.BackgroundColor3 = Color3.fromRGB(28, 28, 40)
-        row.BackgroundTransparency = 0.35; row.BorderSizePixel = 0
-        row.Parent = scrollList
-        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 4)
-
-        local upBtn = Instance.new("TextButton")
-        upBtn.Size = UDim2.new(0, 16, 0, 16)
-        upBtn.Position = UDim2.new(0, 2, 0.5, -20)
-        upBtn.BackgroundColor3 = (i > 1) and Color3.fromRGB(60, 110, 160) or Color3.fromRGB(42, 42, 52)
-        upBtn.BackgroundTransparency = 0.1
-        upBtn.BorderSizePixel = 0
-        upBtn.Text = "▲"
-        upBtn.TextColor3 = (i > 1) and Color3.fromRGB(250, 250, 255) or Color3.fromRGB(85, 85, 105)
-        upBtn.Font = Enum.Font.GothamBold
-        upBtn.TextSize = 10
-        upBtn.AutoButtonColor = false
-        upBtn.Parent = row
-        Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 3)
-        if i > 1 then
-            upBtn.MouseButton1Click:Connect(function()
-                if not S.points[i] or not S.points[i-1] then return end
-                S.points[i], S.points[i-1] = S.points[i-1], S.points[i]
-                renderList(); saveState()
-                updateSaveInfo("moved #" .. i .. " → #" .. (i-1))
-                setStatus(string.format("↕ #%d ↔ #%d", i, i-1), Color3.fromRGB(0, 195, 255))
-            end)
-        end
-
-        local downBtn = Instance.new("TextButton")
-        downBtn.Size = UDim2.new(0, 16, 0, 16)
-        downBtn.Position = UDim2.new(0, 2, 0.5, 4)
-        downBtn.BackgroundColor3 = (i < #S.points) and Color3.fromRGB(60, 110, 160) or Color3.fromRGB(42, 42, 52)
-        downBtn.BackgroundTransparency = 0.1
-        downBtn.BorderSizePixel = 0
-        downBtn.Text = "▼"
-        downBtn.TextColor3 = (i < #S.points) and Color3.fromRGB(250, 250, 255) or Color3.fromRGB(85, 85, 105)
-        downBtn.Font = Enum.Font.GothamBold
-        downBtn.TextSize = 10
-        downBtn.AutoButtonColor = false
-        downBtn.Parent = row
-        Instance.new("UICorner", downBtn).CornerRadius = UDim.new(0, 3)
-        if i < #S.points then
-            downBtn.MouseButton1Click:Connect(function()
-                if not S.points[i] or not S.points[i+1] then return end
-                S.points[i], S.points[i+1] = S.points[i+1], S.points[i]
-                renderList(); saveState()
-                updateSaveInfo("moved #" .. i .. " → #" .. (i+1))
-                setStatus(string.format("↕ #%d ↔ #%d", i, i+1), Color3.fromRGB(0, 195, 255))
-            end)
-        end
-
-        local idx = Instance.new("TextLabel")
-        idx.Size = UDim2.new(0, 22, 0, 20)
-        idx.Position = UDim2.new(0, 20, 0.5, -10)
-        idx.BackgroundTransparency = 1; idx.Text = "#" .. i
-        idx.TextColor3 = Color3.fromRGB(0, 195, 255)
-        idx.Font = Enum.Font.GothamBold; idx.TextSize = 11
-        idx.TextXAlignment = Enum.TextXAlignment.Left; idx.Parent = row
-
-        local coordsLbl = Instance.new("TextLabel")
-        coordsLbl.Size = UDim2.new(1, -154, 0, 16)
-        coordsLbl.Position = UDim2.new(0, 44, 0, 2)
-        coordsLbl.BackgroundTransparency = 1
-        coordsLbl.Text = string.format("%.1f, %.1f, %.1f", pt.pos.X, pt.pos.Y, pt.pos.Z)
-        coordsLbl.TextColor3 = Color3.fromRGB(240, 240, 255); coordsLbl.Font = Enum.Font.Code
-        coordsLbl.TextSize = 10; coordsLbl.TextXAlignment = Enum.TextXAlignment.Left
-        coordsLbl.TextTruncate = Enum.TextTruncate.AtEnd; coordsLbl.Parent = row
-
-        local hold = pt.keyHold or 0.05
-        local holdStr = (hold >= 1) and string.format("%.0fs", hold)
-            or (hold >= 0.1) and string.format("%.1fs", hold)
-            or string.format("%dms", math.floor(hold * 1000))
-
-        local parts = {}
-        if pt.key then table.insert(parts, "⚡" .. pt.key.Name .. "(" .. holdStr .. ")") end
-        if (pt.mouseScreen or pt.mouseWorld) and pt.clickType ~= "none" then
-            table.insert(parts, pt.mouseIsUI and "🎯UI" or "🎯")
-        end
-        if pt.text and #pt.text > 0 then
-            table.insert(parts, '"' .. pt.text .. '"' .. (pt.enter and "↵" or ""))
-        end
-        if #parts == 0 then parts = { "📍 coords only" } end
-
-        local actionLbl = Instance.new("TextLabel")
-        actionLbl.Size = UDim2.new(1, -154, 0, 14)
-        actionLbl.Position = UDim2.new(0, 44, 0, 20)
-        actionLbl.BackgroundTransparency = 1
-        actionLbl.Text = table.concat(parts, "·")
-        actionLbl.TextColor3 = (#parts == 1 and parts[1] == "📍 coords only")
-            and Color3.fromRGB(200, 160, 50) or Color3.fromRGB(255, 175, 65)
-        actionLbl.Font = Enum.Font.Code; actionLbl.TextSize = 9
-        actionLbl.TextXAlignment = Enum.TextXAlignment.Left
-        actionLbl.TextTruncate = Enum.TextTruncate.AtEnd; actionLbl.Parent = row
-
-        local mouseStr
-        if pt.mouseScreen then
-            mouseStr = string.format("🎯(%d,%d)%s %s",
-                math.floor(pt.mouseScreen.X), math.floor(pt.mouseScreen.Y),
-                pt.mouseIsUI and "UI" or "3D",
-                pt.clickType == "left" and "L"
-                    or pt.clickType == "right" and "R"
-                    or pt.clickType == "double" and "D" or "N")
+    if not saveInfo then return end
+    pcall(function()
+        if canSave() then
+            local extra = extraText and ("  ·  " .. extraText) or ""
+            local regionInfo = " [" .. table.concat(S.preferredRegions, ",") .. "]"
+            if S.activeConfig then
+                saveInfo.Text = "💾 " .. S.activeConfig .. regionInfo .. extra
+                saveInfo.TextColor3 = Color3.fromRGB(50, 190, 100)
+            else
+                saveInfo.Text = "💾 state.json" .. regionInfo .. extra
+                saveInfo.TextColor3 = Color3.fromRGB(255, 175, 100)
+            end
         else
-            mouseStr = "🎯 none"
+            saveInfo.Text = "⚠ save unavailable"
+            saveInfo.TextColor3 = Color3.fromRGB(255, 175, 65)
         end
-        local mouseLbl = Instance.new("TextLabel")
-        mouseLbl.Size = UDim2.new(1, -154, 0, 14)
-        mouseLbl.Position = UDim2.new(0, 44, 0, 36)
-        mouseLbl.BackgroundTransparency = 1; mouseLbl.Text = mouseStr
-        mouseLbl.TextColor3 = pt.mouseScreen and Color3.fromRGB(140, 220, 255) or Color3.fromRGB(90, 90, 110)
-        mouseLbl.Font = Enum.Font.Code; mouseLbl.TextSize = 9
-        mouseLbl.TextXAlignment = Enum.TextXAlignment.Left
-        mouseLbl.TextTruncate = Enum.TextTruncate.AtEnd; mouseLbl.Parent = row
-
-        if pt.mouseScreen or pt.mouseWorld then
-            local removeMouseBtn = Instance.new("TextButton")
-            removeMouseBtn.Size = UDim2.new(0, 24, 0, 24)
-            removeMouseBtn.Position = UDim2.new(1, -98, 0.5, -12)
-            removeMouseBtn.BackgroundColor3 = Color3.fromRGB(255, 140, 40)
-            removeMouseBtn.BackgroundTransparency = 0.1
-            removeMouseBtn.BorderSizePixel = 0
-            removeMouseBtn.Text = "✕"
-            removeMouseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-            removeMouseBtn.Font = Enum.Font.GothamBold
-            removeMouseBtn.TextSize = 11
-            removeMouseBtn.AutoButtonColor = false
-            removeMouseBtn.Parent = row
-            Instance.new("UICorner", removeMouseBtn).CornerRadius = UDim.new(0, 4)
-
-            removeMouseBtn.MouseButton1Click:Connect(function()
-                if not S.points[i] then return end
-                S.points[i].mouseScreen = nil
-                S.points[i].mouseWorld = nil
-                S.points[i].mouseIsUI = false
-                S.points[i].clickType = "none"
-                renderList()
-                saveState()
-                updateSaveInfo("mouse removed #" .. i)
-                setStatus(string.format("✕ mouse removed from #%d", i), Color3.fromRGB(255, 140, 40))
-            end)
-        end
-
-        local goBtn = Instance.new("TextButton")
-        goBtn.Size = UDim2.new(0, 40, 0, 24)
-        goBtn.Position = UDim2.new(1, -70, 0.5, -12)
-        goBtn.BackgroundColor3 = Color3.fromRGB(0, 140, 200)
-        goBtn.BackgroundTransparency = 0.1; goBtn.BorderSizePixel = 0
-        goBtn.Text = "GO"; goBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        goBtn.Font = Enum.Font.GothamBold; goBtn.TextSize = 10
-        goBtn.AutoButtonColor = false; goBtn.Parent = row
-        Instance.new("UICorner", goBtn).CornerRadius = UDim.new(0, 4)
-
-        local delBtn = Instance.new("TextButton")
-        delBtn.Size = UDim2.new(0, 24, 0, 24)
-        delBtn.Position = UDim2.new(1, -26, 0.5, -12)
-        delBtn.BackgroundColor3 = Color3.fromRGB(145, 65, 65)
-        delBtn.BackgroundTransparency = 0.1; delBtn.BorderSizePixel = 0
-        delBtn.Text = "X"; delBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-        delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 11
-        delBtn.AutoButtonColor = false; delBtn.Parent = row
-        Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 4)
-
-        goBtn.MouseButton1Click:Connect(function()
-            if S.tourActive then S.tourActive = false end
-            if not S.points[i] then return end
-            local ptCopy = S.points[i]
-            textBox:ReleaseFocus()
-            setStatus(string.format("→ #%d", i))
-            startFly(ptCopy.pos, ptCopy.cf, function()
-                setStatus(string.format("✓ #%d — выполняю", i))
-                local cur = getRoot()
-                local hover = nil
-                if cur then
-                    applyArrivalView(ptCopy, cur)
-                    hover = Instance.new("BodyVelocity")
-                    hover.Name = "CoordHUD_Hover"
-                    hover.MaxForce = Vector3.new(1e6, 1e6, 1e6)
-                    hover.Velocity = Vector3.zero; hover.Parent = cur
-                end
-                task.spawn(function()
-                    task.wait(0.05)
-                    executeAction(ptCopy)
-                    task.wait(S.tourDelay)
-                    if hover and hover.Parent then pcall(function() hover:Destroy() end) end
-                    restoreArrivalCamera()
-                    setStatus(string.format("✓ #%d готово", i), Color3.fromRGB(50, 190, 100))
-                end)
-            end)
-        end)
-
-        delBtn.MouseButton1Click:Connect(function()
-            if S.tourActive then S.tourActive = false; stopFly()
-                setStatus("⏹ тур остановлен") end
-            table.remove(S.points, i)
-            renderList()
-            saveState()
-            updateSaveInfo("deleted #" .. i)
-            setStatus(string.format("удалено · всего: %d", #S.points))
-        end)
-    end
+    end)
 end
 
---=====================================================================
--- TOUR
---=====================================================================
-local function stopTour()
+local function updateMouseInfo()
+    if not mouseInfo then return end
+    pcall(function()
+        if not S.currentMouseScreen then
+            mouseInfo.Text = "🎯 not picked · " .. tostring(S.currentClickType or "left")
+            mouseInfo.TextColor3 = Color3.fromRGB(120, 120, 140)
+        else
+            local s = S.currentMouseScreen
+            local tag = S.currentMouseIsUI and " [UI]" or (S.currentMouseWorld and " [3D]" or "")
+            mouseInfo.Text = string.format("🎯(%d,%d)%s · %s",
+                math.floor(s.X), math.floor(s.Y), tag, tostring(S.currentClickType))
+            mouseInfo.TextColor3 = Color3.fromRGB(255, 175, 65)
+        end
+    end)
+end
+
+local function makeBtn(xPos, yPos, w, h, text, color, onClick)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, w, 0, h)
+    btn.Position = UDim2.new(0, xPos, 0, yPos)
+    btn.BackgroundColor3 = color; btn.BackgroundTransparency = 0.1
+    btn.BorderSizePixel = 0; btn.Text = text
+    btn.TextColor3 = Color3.fromRGB(250, 250, 255)
+    btn.Font = Enum.Font.GothamBold; btn.TextSize = 10
+    btn.AutoButtonColor = false; btn.Parent = frame
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local bcVal = Instance.new("Color3Value")
+    bcVal.Name = "_BaseColor"
+    bcVal.Value = color
+    bcVal.Parent = btn
+
+    btn.MouseEnter:Connect(function()
+        pcall(function()
+            btn.BackgroundColor3 = bcVal.Value:Lerp(Color3.new(1,1,1), 0.2)
+        end)
+    end)
+    btn.MouseLeave:Connect(function()
+        pcall(function()
+            btn.BackgroundColor3 = bcVal.Value
+        end)
+    end)
+    if onClick then
+        btn.MouseButton1Click:Connect(function() pcall(onClick) end)
+    end
+    return btn
+end
+
+local function setBtnToggle(btn, on, colorOn, colorOff, textOn, textOff)
+    if not btn then return end
+    pcall(function()
+        local newColor = on and colorOn or colorOff
+        local bcVal = btn:FindFirstChild("_BaseColor")
+        if bcVal then bcVal.Value = newColor end
+        btn.BackgroundColor3 = newColor
+        btn.TextColor3 = on and Color3.fromRGB(0, 255, 130) or Color3.fromRGB(250, 250, 255)
+        if textOn and textOff then btn.Text = on and textOn or textOff end
+        local st = btn:FindFirstChildOfClass("UIStroke")
+        if not st then
+            st = Instance.new("UIStroke")
+            st.Thickness = 2
+            st.Parent = btn
+        end
+        st.Color = on and Color3.fromRGB(0, 255, 130) or Color3.fromRGB(110, 110, 140)
+        st.Transparency = on and 0 or 0.55
+        local dot = btn:FindFirstChild("StateDot")
+        if not dot then
+            dot = Instance.new("Frame")
+            dot.Name = "StateDot"
+            dot.Size = UDim2.new(0, 10, 0, 10)
+            dot.Position = UDim2.new(0, 4, 0.5, -5)
+            dot.BorderSizePixel = 0
+            dot.ZIndex = 20
+            dot.Parent = btn
+            Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+        end
+        dot.BackgroundColor3 = on and Color3.fromRGB(0, 255, 100) or Color3.fromRGB(255, 80, 80)
+    end)
+end
+
+local stopTour, onTourSuccess, goNext, startTour, tryAutoStart
+
+stopTour = function()
     S.tourActive = false
     S.tourIndex = 1
+    S.autoTourStarted = false
     stopFly()
     restoreArrivalCamera()
 end
 
-local function onTourSuccess()
+onTourSuccess = function()
     local n = #S.points
+    S.autoTourStarted = false
     setStatus(string.format("✓ тур завершён (%d точек)", n), Color3.fromRGB(50, 190, 100))
     if S.hopAfterTour then
         task.wait(0.5)
         saveState()
-
         local hasFile = type(isfile) == "function" and isfile(SCRIPT_FILE)
         local hasQueue = (syn and type(syn.queue_on_teleport) == "function")
             or type(queue_on_teleport) == "function"
             or type(queueteleport) == "function"
         if not hasFile or not hasQueue then
-            dprint("hop warnings: hasFile=" .. tostring(hasFile) .. " hasQueue=" .. tostring(hasQueue))
             setStatus("⚠ auto-rejoin unavailable — хоп без возврата", Color3.fromRGB(255, 175, 65))
             task.wait(0.6)
         end
-
         queueAutoRejoin()
         task.wait(0.3)
-        setStatus("⏳ сервер хоп...", Color3.fromRGB(255, 175, 65))
+        setStatus("⏳ сервер хоп [" .. table.concat(S.preferredRegions, ",") .. "]...", Color3.fromRGB(255, 175, 65))
         local ok = serverHop()
         if not ok then
-            setStatus("✗ хоп не удался — нажми TOUR чтобы повторить", Color3.fromRGB(225, 75, 75))
+            setStatus("✗ хоп не удался — жми TOUR чтобы повторить", Color3.fromRGB(225, 75, 75))
         end
     end
 end
 
-local goNext
 goNext = function()
     if not S.tourActive then return end
     if S.tourIndex > #S.points then
@@ -1485,7 +1353,7 @@ goNext = function()
     end
 end
 
-local function startTour()
+startTour = function()
     if #S.points == 0 then
         setStatus("✗ нет точек", Color3.fromRGB(225, 75, 75)); return
     end
@@ -1497,7 +1365,7 @@ local function startTour()
     goNext()
 end
 
-local function tryAutoStart()
+tryAutoStart = function()
     if S.autoTourStarted then return end
     if not S.autoLoop then return end
     if #S.points == 0 then return end
@@ -1512,15 +1380,569 @@ local function tryAutoStart()
             S.autoTourStarted = false
             return
         end
+        for i = 5, 1, -1 do
+            if not S.autoLoop then
+                setStatus("авто-старт отменён", Color3.fromRGB(120, 120, 140))
+                S.autoTourStarted = false
+                return
+            end
+            setStatus(string.format("авто-старт через %dс", i), Color3.fromRGB(0, 195, 255))
+            task.wait(1)
+        end
+        if not S.autoLoop then
+            setStatus("авто-старт отменён", Color3.fromRGB(120, 120, 140))
+            S.autoTourStarted = false
+            return
+        end
         setStatus("авто-старт тура...", Color3.fromRGB(0, 195, 255))
         task.wait(0.3)
+        if not S.autoLoop then S.autoTourStarted = false; return end
         startTour()
     end)
 end
 
---=====================================================================
--- WIRE BUTTONS
---=====================================================================
+local loopBtn = makeBtn(8, 172, (W - 16)/2 - 2, 26,
+    "AutoLoop: OFF", Color3.fromRGB(60, 90, 130),
+    function()
+        pcall(function() textBox:ReleaseFocus() end)
+        S.autoLoop = not S.autoLoop
+        setBtnToggle(loopBtn, S.autoLoop,
+            Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+            "AutoLoop: ON", "AutoLoop: OFF")
+        saveState()
+        if S.autoLoop then
+            if #S.points == 0 then
+                setStatus("AutoLoop ON, но нет точек", Color3.fromRGB(255, 175, 65))
+            elseif S.tourActive then
+                setStatus("AutoLoop ON (тур уже идёт)", Color3.fromRGB(50, 190, 100))
+            else
+                setStatus("AutoLoop ON — авто-старт через 5с", Color3.fromRGB(0, 195, 255))
+                S.autoTourStarted = false
+                tryAutoStart()
+            end
+        else
+            setStatus("AutoLoop OFF", Color3.fromRGB(120, 120, 140))
+        end
+    end)
+
+local hopBtn = makeBtn((W - 16)/2 + 10, 172, (W - 16)/2 - 2, 26,
+    "Hop after tour: OFF", Color3.fromRGB(60, 90, 130),
+    function()
+        pcall(function() textBox:ReleaseFocus() end)
+        S.hopAfterTour = not S.hopAfterTour
+        setBtnToggle(hopBtn, S.hopAfterTour,
+            Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+            "Hop after tour: ON", "Hop after tour: OFF")
+        saveState()
+        if S.hopAfterTour then
+            setStatus("Hop ON [" .. table.concat(S.preferredRegions, ",") .. "]", Color3.fromRGB(50, 190, 100))
+        else
+            setStatus("Hop OFF", Color3.fromRGB(120, 120, 140))
+        end
+    end)
+
+local btnY = 204
+local btnW = (W - 48) / 5
+local coordsBtn = makeBtn(8,            btnY, btnW, 30, "📍 COORDS", Color3.fromRGB(200, 160, 50))
+local addBtn    = makeBtn(16 + btnW,    btnY, btnW, 30, "＋ ADD",   Color3.fromRGB(50, 190, 100))
+local tourBtn   = makeBtn(24 + btnW*2,  btnY, btnW, 30, "▶ TOUR",  Color3.fromRGB(0, 140, 200))
+local stopBtn   = makeBtn(32 + btnW*3,  btnY, btnW, 30, "⏹ STOP",  Color3.fromRGB(145, 65, 65))
+local clearBtn  = makeBtn(40 + btnW*4,  btnY, btnW, 30, "🗑 CLEAR", Color3.fromRGB(110, 45, 110))
+
+local scrollList = Instance.new("ScrollingFrame")
+scrollList.Size = UDim2.new(1, -16, 1, -324)
+scrollList.Position = UDim2.new(0, 8, 0, 278)
+scrollList.BackgroundColor3 = Color3.fromRGB(24, 24, 32)
+scrollList.BackgroundTransparency = 0.3; scrollList.BorderSizePixel = 0
+scrollList.ScrollBarThickness = 5
+scrollList.ScrollBarImageColor3 = Color3.fromRGB(0, 195, 255)
+scrollList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scrollList.CanvasSize = UDim2.new(0, 0, 0, 0)
+scrollList.Parent = frame
+Instance.new("UICorner", scrollList).CornerRadius = UDim.new(0, 6)
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 3)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = scrollList
+
+local listPad = Instance.new("UIPadding")
+listPad.PaddingLeft = UDim.new(0, 4); listPad.PaddingRight = UDim.new(0, 4)
+listPad.PaddingTop = UDim.new(0, 4); listPad.PaddingBottom = UDim.new(0, 4)
+listPad.Parent = scrollList
+
+local function renderList()
+    local ok, err = pcall(function()
+        for _, c in ipairs(scrollList:GetChildren()) do
+            if c:IsA("Frame") then c:Destroy() end
+        end
+        for i, pt in ipairs(S.points) do
+            if pt and pt.pos then
+                local row = Instance.new("Frame")
+                row.Size = UDim2.new(1, 0, 0, 56)
+                row.LayoutOrder = i
+                row.BackgroundColor3 = Color3.fromRGB(28, 28, 40)
+                row.BackgroundTransparency = 0.35; row.BorderSizePixel = 0
+                row.Parent = scrollList
+                Instance.new("UICorner", row).CornerRadius = UDim.new(0, 4)
+
+                local upBtn = Instance.new("TextButton")
+                upBtn.Size = UDim2.new(0, 16, 0, 16)
+                upBtn.Position = UDim2.new(0, 2, 0.5, -20)
+                upBtn.BackgroundColor3 = (i > 1) and Color3.fromRGB(60, 110, 160) or Color3.fromRGB(42, 42, 52)
+                upBtn.BackgroundTransparency = 0.1
+                upBtn.BorderSizePixel = 0
+                upBtn.Text = "▲"
+                upBtn.TextColor3 = (i > 1) and Color3.fromRGB(250, 250, 255) or Color3.fromRGB(85, 85, 105)
+                upBtn.Font = Enum.Font.GothamBold; upBtn.TextSize = 10
+                upBtn.AutoButtonColor = false; upBtn.Parent = row
+                Instance.new("UICorner", upBtn).CornerRadius = UDim.new(0, 3)
+                if i > 1 then
+                    upBtn.MouseButton1Click:Connect(function()
+                        pcall(function()
+                            if not S.points[i] or not S.points[i-1] then return end
+                            S.points[i], S.points[i-1] = S.points[i-1], S.points[i]
+                            renderList(); saveState()
+                            setStatus(string.format("↕ #%d ↔ #%d", i, i-1), Color3.fromRGB(0, 195, 255))
+                        end)
+                    end)
+                end
+
+                local downBtn = Instance.new("TextButton")
+                downBtn.Size = UDim2.new(0, 16, 0, 16)
+                downBtn.Position = UDim2.new(0, 2, 0.5, 4)
+                downBtn.BackgroundColor3 = (i < #S.points) and Color3.fromRGB(60, 110, 160) or Color3.fromRGB(42, 42, 52)
+                downBtn.BackgroundTransparency = 0.1; downBtn.BorderSizePixel = 0
+                downBtn.Text = "▼"
+                downBtn.TextColor3 = (i < #S.points) and Color3.fromRGB(250, 250, 255) or Color3.fromRGB(85, 85, 105)
+                downBtn.Font = Enum.Font.GothamBold; downBtn.TextSize = 10
+                downBtn.AutoButtonColor = false; downBtn.Parent = row
+                Instance.new("UICorner", downBtn).CornerRadius = UDim.new(0, 3)
+                if i < #S.points then
+                    downBtn.MouseButton1Click:Connect(function()
+                        pcall(function()
+                            if not S.points[i] or not S.points[i+1] then return end
+                            S.points[i], S.points[i+1] = S.points[i+1], S.points[i]
+                            renderList(); saveState()
+                            setStatus(string.format("↕ #%d ↔ #%d", i, i+1), Color3.fromRGB(0, 195, 255))
+                        end)
+                    end)
+                end
+
+                local idx = Instance.new("TextLabel")
+                idx.Size = UDim2.new(0, 22, 0, 20)
+                idx.Position = UDim2.new(0, 20, 0.5, -10)
+                idx.BackgroundTransparency = 1; idx.Text = "#" .. i
+                idx.TextColor3 = Color3.fromRGB(0, 195, 255)
+                idx.Font = Enum.Font.GothamBold; idx.TextSize = 11
+                idx.TextXAlignment = Enum.TextXAlignment.Left; idx.Parent = row
+
+                local coordsLbl = Instance.new("TextLabel")
+                coordsLbl.Size = UDim2.new(1, -154, 0, 16)
+                coordsLbl.Position = UDim2.new(0, 44, 0, 2)
+                coordsLbl.BackgroundTransparency = 1
+                coordsLbl.Text = string.format("%.1f, %.1f, %.1f", pt.pos.X, pt.pos.Y, pt.pos.Z)
+                coordsLbl.TextColor3 = Color3.fromRGB(240, 240, 255); coordsLbl.Font = Enum.Font.Code
+                coordsLbl.TextSize = 10; coordsLbl.TextXAlignment = Enum.TextXAlignment.Left
+                coordsLbl.TextTruncate = Enum.TextTruncate.AtEnd; coordsLbl.Parent = row
+
+                local hold = pt.keyHold or 0.05
+                local holdStr = (hold >= 1) and string.format("%.0fs", hold)
+                    or (hold >= 0.1) and string.format("%.1fs", hold)
+                    or string.format("%dms", math.floor(hold * 1000))
+
+                local parts = {}
+                if pt.key then table.insert(parts, "⚡" .. pt.key.Name .. "(" .. holdStr .. ")") end
+                if (pt.mouseScreen or pt.mouseWorld) and pt.clickType ~= "none" then
+                    table.insert(parts, pt.mouseIsUI and "🎯UI" or "🎯")
+                end
+                if pt.text and #pt.text > 0 then
+                    table.insert(parts, '"' .. pt.text .. '"' .. (pt.enter and "↵" or ""))
+                end
+                if #parts == 0 then parts = { "📍 coords only" } end
+
+                local actionLbl = Instance.new("TextLabel")
+                actionLbl.Size = UDim2.new(1, -154, 0, 14)
+                actionLbl.Position = UDim2.new(0, 44, 0, 20)
+                actionLbl.BackgroundTransparency = 1
+                actionLbl.Text = table.concat(parts, "·")
+                actionLbl.TextColor3 = (#parts == 1 and parts[1] == "📍 coords only")
+                    and Color3.fromRGB(200, 160, 50) or Color3.fromRGB(255, 175, 65)
+                actionLbl.Font = Enum.Font.Code; actionLbl.TextSize = 9
+                actionLbl.TextXAlignment = Enum.TextXAlignment.Left
+                actionLbl.TextTruncate = Enum.TextTruncate.AtEnd; actionLbl.Parent = row
+
+                local mouseStr
+                if pt.mouseScreen then
+                    mouseStr = string.format("🎯(%d,%d)%s %s",
+                        math.floor(pt.mouseScreen.X), math.floor(pt.mouseScreen.Y),
+                        pt.mouseIsUI and "UI" or "3D",
+                        pt.clickType == "left" and "L"
+                            or pt.clickType == "right" and "R"
+                            or pt.clickType == "double" and "D" or "N")
+                else
+                    mouseStr = "🎯 none"
+                end
+                local mouseLbl = Instance.new("TextLabel")
+                mouseLbl.Size = UDim2.new(1, -154, 0, 14)
+                mouseLbl.Position = UDim2.new(0, 44, 0, 36)
+                mouseLbl.BackgroundTransparency = 1; mouseLbl.Text = mouseStr
+                mouseLbl.TextColor3 = pt.mouseScreen and Color3.fromRGB(140, 220, 255) or Color3.fromRGB(90, 90, 110)
+                mouseLbl.Font = Enum.Font.Code; mouseLbl.TextSize = 9
+                mouseLbl.TextXAlignment = Enum.TextXAlignment.Left
+                mouseLbl.TextTruncate = Enum.TextTruncate.AtEnd; mouseLbl.Parent = row
+
+                if pt.mouseScreen or pt.mouseWorld then
+                    local rmMouse = Instance.new("TextButton")
+                    rmMouse.Size = UDim2.new(0, 24, 0, 24)
+                    rmMouse.Position = UDim2.new(1, -98, 0.5, -12)
+                    rmMouse.BackgroundColor3 = Color3.fromRGB(255, 140, 40)
+                    rmMouse.BackgroundTransparency = 0.1
+                    rmMouse.BorderSizePixel = 0; rmMouse.Text = "✕"
+                    rmMouse.TextColor3 = Color3.fromRGB(255, 255, 255)
+                    rmMouse.Font = Enum.Font.GothamBold; rmMouse.TextSize = 11
+                    rmMouse.AutoButtonColor = false; rmMouse.Parent = row
+                    Instance.new("UICorner", rmMouse).CornerRadius = UDim.new(0, 4)
+                    rmMouse.MouseButton1Click:Connect(function()
+                        pcall(function()
+                            if not S.points[i] then return end
+                            S.points[i].mouseScreen = nil
+                            S.points[i].mouseWorld = nil
+                            S.points[i].mouseIsUI = false
+                            S.points[i].clickType = "none"
+                            renderList(); saveState()
+                            setStatus(string.format("✕ mouse removed #%d", i), Color3.fromRGB(255, 140, 40))
+                        end)
+                    end)
+                end
+
+                local goBtn = Instance.new("TextButton")
+                goBtn.Size = UDim2.new(0, 40, 0, 24)
+                goBtn.Position = UDim2.new(1, -70, 0.5, -12)
+                goBtn.BackgroundColor3 = Color3.fromRGB(0, 140, 200)
+                goBtn.BackgroundTransparency = 0.1; goBtn.BorderSizePixel = 0
+                goBtn.Text = "GO"; goBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+                goBtn.Font = Enum.Font.GothamBold; goBtn.TextSize = 10
+                goBtn.AutoButtonColor = false; goBtn.Parent = row
+                Instance.new("UICorner", goBtn).CornerRadius = UDim.new(0, 4)
+
+                local delBtn = Instance.new("TextButton")
+                delBtn.Size = UDim2.new(0, 24, 0, 24)
+                delBtn.Position = UDim2.new(1, -26, 0.5, -12)
+                delBtn.BackgroundColor3 = Color3.fromRGB(145, 65, 65)
+                delBtn.BackgroundTransparency = 0.1; delBtn.BorderSizePixel = 0
+                delBtn.Text = "X"; delBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+                delBtn.Font = Enum.Font.GothamBold; delBtn.TextSize = 11
+                delBtn.AutoButtonColor = false; delBtn.Parent = row
+                Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 4)
+
+                goBtn.MouseButton1Click:Connect(function()
+                    pcall(function()
+                        if S.tourActive then S.tourActive = false end
+                        if not S.points[i] then return end
+                        local ptCopy = S.points[i]
+                        textBox:ReleaseFocus()
+                        setStatus(string.format("→ #%d", i))
+                        startFly(ptCopy.pos, ptCopy.cf, function()
+                            setStatus(string.format("✓ #%d — выполняю", i))
+                            local cur = getRoot()
+                            local hover = nil
+                            if cur then
+                                applyArrivalView(ptCopy, cur)
+                                hover = Instance.new("BodyVelocity")
+                                hover.Name = "CoordHUD_Hover"
+                                hover.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+                                hover.Velocity = Vector3.zero; hover.Parent = cur
+                            end
+                            task.spawn(function()
+                                task.wait(0.05)
+                                executeAction(ptCopy)
+                                task.wait(S.tourDelay)
+                                if hover and hover.Parent then pcall(function() hover:Destroy() end) end
+                                restoreArrivalCamera()
+                                setStatus(string.format("✓ #%d готово", i), Color3.fromRGB(50, 190, 100))
+                            end)
+                        end)
+                    end)
+                end)
+
+                delBtn.MouseButton1Click:Connect(function()
+                    pcall(function()
+                        if S.tourActive then S.tourActive = false; stopFly() end
+                        table.remove(S.points, i)
+                        renderList(); saveState()
+                        setStatus(string.format("удалено · всего: %d", #S.points))
+                    end)
+                end)
+            end
+        end
+    end)
+    if not ok then
+        warn("[CoordHUD] renderList error: " .. tostring(err))
+    end
+end
+
+local function applyLoadedToUi()
+    renderList()
+    setBtnToggle(loopBtn, S.autoLoop, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+        "AutoLoop: ON", "AutoLoop: OFF")
+    setBtnToggle(hopBtn, S.hopAfterTour, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+        "Hop after tour: ON", "Hop after tour: OFF")
+    if S.currentKey then keyBtn.Text = S.currentKey.Name else keyBtn.Text = "NONE" end
+    for i, h in ipairs(HOLD_CYCLE) do
+        if math.abs(h - S.currentKeyHold) < 0.001 then
+            S.currentKeyHoldIdx = i
+            holdBtn.Text = "Hold: " .. HOLD_LABEL[i]
+            break
+        end
+    end
+    enterToggle.Text = (S.currentEnter and "☑" or "☐") .. " Enter"
+    enterToggle.TextColor3 = S.currentEnter and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(175, 175, 195)
+    clickTypeBtn.Text = CLICK_LABEL[S.currentClickType] or "Click: Left"
+    updateSaveInfo()
+end
+
+local cfgPicker = nil
+local renderCfgPicker = nil
+
+local cfgBtnW = (W - 32) / 3
+local saveCfgBtn = makeBtn(8, 580, cfgBtnW, 24, "💾 SAVE", Color3.fromRGB(50, 130, 90),
+    function()
+        textBox:ReleaseFocus()
+        local name = textBox.Text
+        if name == "" then name = "default" end
+        name = sanitizeConfigName(name)
+        textBox.Text = name
+        local ok = saveConfig(name, true)
+        if ok then
+            S.activeConfig = name
+            updateSaveInfo()
+            setStatus("💾 сохранено → " .. name, Color3.fromRGB(50, 190, 100))
+            if renderCfgPicker then renderCfgPicker() end
+        else
+            setStatus("✗ ошибка сохранения", Color3.fromRGB(225, 75, 75))
+        end
+    end)
+
+local loadCfgBtn = makeBtn(8 + cfgBtnW + 4, 580, cfgBtnW, 24, "📂 LOAD", Color3.fromRGB(80, 100, 160),
+    function()
+        textBox:ReleaseFocus()
+        local name = textBox.Text
+        if name == "" then
+            if cfgPicker then
+                cfgPicker.Visible = true
+                if renderCfgPicker then renderCfgPicker() end
+                setStatus("📋 выбери конфиг", Color3.fromRGB(0, 195, 255))
+            end
+            return
+        end
+        name = sanitizeConfigName(name)
+        local ok = loadConfig(name)
+        if ok then
+            S.activeConfig = name
+            textBox.Text = name
+            applyLoadedToUi()
+            setStatus("📂 загружено: " .. name .. " (" .. #S.points .. " pts)", Color3.fromRGB(50, 190, 100))
+            if renderCfgPicker then renderCfgPicker() end
+        else
+            setStatus("✗ не найден: " .. name, Color3.fromRGB(225, 75, 75))
+        end
+    end)
+
+local configsBtn = makeBtn(8 + (cfgBtnW + 4) * 2, 580, cfgBtnW, 24, "📋 LIST", Color3.fromRGB(0, 140, 200),
+    function()
+        textBox:ReleaseFocus()
+        if cfgPicker then
+            cfgPicker.Visible = not cfgPicker.Visible
+            if cfgPicker.Visible and renderCfgPicker then renderCfgPicker() end
+        end
+    end)
+
+do
+    cfgPicker = Instance.new("Frame")
+    cfgPicker.Name = "ConfigPicker"
+    cfgPicker.Size = UDim2.new(0, 260, 0, 340)
+    cfgPicker.Position = UDim2.new(0, W + 40, 0, 40)
+    cfgPicker.BackgroundColor3 = Color3.fromRGB(22, 22, 30)
+    cfgPicker.BackgroundTransparency = 0.05
+    cfgPicker.BorderSizePixel = 0
+    cfgPicker.Visible = false
+    cfgPicker.ZIndex = 100
+    cfgPicker.Parent = gui
+    Instance.new("UICorner", cfgPicker).CornerRadius = UDim.new(0, 10)
+
+    local cps = Instance.new("UIStroke")
+    cps.Color = Color3.fromRGB(0, 195, 255)
+    cps.Thickness = 1.5
+    cps.Transparency = 0.35
+    cps.Parent = cfgPicker
+
+    local cpTitle = Instance.new("TextLabel")
+    cpTitle.Size = UDim2.new(1, 0, 0, 26)
+    cpTitle.BackgroundColor3 = Color3.fromRGB(35, 35, 48)
+    cpTitle.BackgroundTransparency = 0.3
+    cpTitle.BorderSizePixel = 0
+    cpTitle.Text = "📋 CONFIGS"
+    cpTitle.TextColor3 = Color3.fromRGB(0, 195, 255)
+    cpTitle.Font = Enum.Font.GothamBold
+    cpTitle.TextSize = 12
+    cpTitle.ZIndex = 101
+    cpTitle.Parent = cfgPicker
+    Instance.new("UICorner", cpTitle).CornerRadius = UDim.new(0, 10)
+
+    local cpClose = Instance.new("TextButton")
+    cpClose.Size = UDim2.new(0, 22, 0, 22)
+    cpClose.Position = UDim2.new(1, -26, 0, 2)
+    cpClose.BackgroundColor3 = Color3.fromRGB(145, 65, 65)
+    cpClose.BackgroundTransparency = 0.1
+    cpClose.BorderSizePixel = 0
+    cpClose.Text = "×"
+    cpClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+    cpClose.Font = Enum.Font.GothamBold
+    cpClose.TextSize = 14
+    cpClose.ZIndex = 102
+    cpClose.Parent = cfgPicker
+    Instance.new("UICorner", cpClose).CornerRadius = UDim.new(0, 4)
+    cpClose.MouseButton1Click:Connect(function()
+        pcall(function() cfgPicker.Visible = false end)
+    end)
+
+    local cpScroll = Instance.new("ScrollingFrame")
+    cpScroll.Size = UDim2.new(1, -16, 1, -38)
+    cpScroll.Position = UDim2.new(0, 8, 0, 32)
+    cpScroll.BackgroundTransparency = 1
+    cpScroll.BorderSizePixel = 0
+    cpScroll.ScrollBarThickness = 4
+    cpScroll.ScrollBarImageColor3 = Color3.fromRGB(0, 195, 255)
+    cpScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    cpScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    cpScroll.ZIndex = 101
+    cpScroll.Parent = cfgPicker
+
+    local cpLayout = Instance.new("UIListLayout")
+    cpLayout.Padding = UDim.new(0, 4)
+    cpLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    cpLayout.Parent = cpScroll
+
+    renderCfgPicker = function()
+        pcall(function()
+            for _, c in ipairs(cpScroll:GetChildren()) do
+                if c:IsA("Frame") then c:Destroy() end
+            end
+            local names = listConfigNames() or {}
+            if #names == 0 then
+                local empty = Instance.new("TextLabel")
+                empty.Size = UDim2.new(1, 0, 0, 30)
+                empty.BackgroundTransparency = 1
+                empty.Text = "конфигов нет"
+                empty.TextColor3 = Color3.fromRGB(120, 120, 140)
+                empty.Font = Enum.Font.Gotham
+                empty.TextSize = 11
+                empty.ZIndex = 102
+                empty.Parent = cpScroll
+                return
+            end
+            table.sort(names)
+            for i, name in ipairs(names) do
+                local isActive = (name == S.activeConfig)
+                local row = Instance.new("Frame")
+                row.Size = UDim2.new(1, 0, 0, 28)
+                row.LayoutOrder = i
+                row.BackgroundColor3 = isActive
+                    and Color3.fromRGB(40, 90, 60)
+                    or Color3.fromRGB(35, 35, 45)
+                row.BackgroundTransparency = 0.2
+                row.BorderSizePixel = 0
+                row.ZIndex = 102
+                row.Parent = cpScroll
+                Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+                local activeDot = Instance.new("Frame")
+                activeDot.Size = UDim2.new(0, 8, 0, 8)
+                activeDot.Position = UDim2.new(0, 6, 0.5, -4)
+                activeDot.BorderSizePixel = 0
+                activeDot.BackgroundColor3 = isActive
+                    and Color3.fromRGB(0, 255, 100)
+                    or Color3.fromRGB(80, 80, 100)
+                activeDot.ZIndex = 103
+                activeDot.Parent = row
+                Instance.new("UICorner", activeDot).CornerRadius = UDim.new(1, 0)
+
+                local nameLbl = Instance.new("TextLabel")
+                nameLbl.Size = UDim2.new(1, -74, 1, 0)
+                nameLbl.Position = UDim2.new(0, 20, 0, 0)
+                nameLbl.BackgroundTransparency = 1
+                nameLbl.Text = name
+                nameLbl.TextColor3 = isActive
+                    and Color3.fromRGB(120, 255, 150)
+                    or Color3.fromRGB(220, 220, 235)
+                nameLbl.Font = Enum.Font.Code
+                nameLbl.TextSize = 11
+                nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+                nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+                nameLbl.ZIndex = 103
+                nameLbl.Parent = row
+
+                local loadBtn = Instance.new("TextButton")
+                loadBtn.Size = UDim2.new(0, 44, 0, 20)
+                loadBtn.Position = UDim2.new(1, -70, 0, 4)
+                loadBtn.BackgroundColor3 = isActive
+                    and Color3.fromRGB(40, 160, 90)
+                    or Color3.fromRGB(0, 140, 200)
+                loadBtn.BorderSizePixel = 0
+                loadBtn.Text = isActive and "✓" or "LOAD"
+                loadBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+                loadBtn.Font = Enum.Font.GothamBold
+                loadBtn.TextSize = 9
+                loadBtn.ZIndex = 104
+                loadBtn.Parent = row
+                Instance.new("UICorner", loadBtn).CornerRadius = UDim.new(0, 4)
+
+                local delBtn = Instance.new("TextButton")
+                delBtn.Size = UDim2.new(0, 22, 0, 20)
+                delBtn.Position = UDim2.new(1, -24, 0, 4)
+                delBtn.BackgroundColor3 = Color3.fromRGB(145, 65, 65)
+                delBtn.BorderSizePixel = 0
+                delBtn.Text = "×"
+                delBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+                delBtn.Font = Enum.Font.GothamBold
+                delBtn.TextSize = 13
+                delBtn.ZIndex = 104
+                delBtn.Parent = row
+                Instance.new("UICorner", delBtn).CornerRadius = UDim.new(0, 4)
+
+                loadBtn.MouseButton1Click:Connect(function()
+                    pcall(function()
+                        local ok = loadConfig(name)
+                        if ok then
+                            S.activeConfig = name
+                            textBox.Text = name
+                            applyLoadedToUi()
+                            cfgPicker.Visible = false
+                            setStatus("📂 " .. name .. " (" .. #S.points .. " pts)", Color3.fromRGB(50, 190, 100))
+                        else
+                            setStatus("✗ не удалось: " .. name, Color3.fromRGB(225, 75, 75))
+                        end
+                    end)
+                end)
+
+                delBtn.MouseButton1Click:Connect(function()
+                    pcall(function()
+                        deleteConfigFile(name)
+                        if S.activeConfig == name then
+                            S.activeConfig = nil
+                            saveStateToFile(STATE_FILE)
+                        end
+                        renderCfgPicker()
+                        updateSaveInfo()
+                        setStatus("🗑 удалён: " .. name, Color3.fromRGB(255, 175, 65))
+                    end)
+                end)
+            end
+        end)
+    end
+end
+
 enterToggle.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     S.currentEnter = not S.currentEnter
@@ -1529,8 +1951,6 @@ enterToggle.MouseButton1Click:Connect(function()
     saveState()
 end)
 
-local CLICK_CYCLE = { "left", "right", "double", "none" }
-local CLICK_LABEL = { left = "Click: Left", right = "Click: Right", double = "Click: Double", none = "Click: None" }
 clickTypeBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     local i = 1
@@ -1557,14 +1977,13 @@ pickMouseBtn.MouseButton1Click:Connect(function()
     S.pickArmMode = true
     pickMouseBtn.Text = "click..."
     pickMouseBtn.BackgroundColor3 = Color3.fromRGB(255, 175, 65)
-    setStatus("кликни по миру/полю чтобы запомнить точку", Color3.fromRGB(255, 175, 65))
+    setStatus("кликни по миру/полю", Color3.fromRGB(255, 175, 65))
 end)
 
 clearMouseBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     if not S.currentMouseScreen and not S.currentMouseWorld then
-        setStatus("🎯 и так пусто", Color3.fromRGB(120, 120, 140))
-        return
+        setStatus("🎯 и так пусто", Color3.fromRGB(120, 120, 140)); return
     end
     S.currentMouseScreen = nil
     S.currentMouseWorld = nil
@@ -1576,9 +1995,7 @@ end)
 coordsBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     local hrp = getRoot()
-    if not hrp then
-        setStatus("✗ нет персонажа", Color3.fromRGB(225, 75, 75)); return
-    end
+    if not hrp then setStatus("✗ нет персонажа", Color3.fromRGB(225, 75, 75)); return end
     local cam = workspace.CurrentCamera
     table.insert(S.points, {
         pos = hrp.Position, cf = hrp.CFrame,
@@ -1589,18 +2006,14 @@ coordsBtn.MouseButton1Click:Connect(function()
         mouseScreen = nil, mouseWorld = nil, mouseIsUI = false,
         clickType = "none",
     })
-    renderList()
-    saveState()
-    updateSaveInfo("+" .. #S.points)
-    setStatus(string.format("📍 координата #%d (без действий)", #S.points), Color3.fromRGB(50, 190, 100))
+    renderList(); saveState()
+    setStatus(string.format("📍 координата #%d", #S.points), Color3.fromRGB(50, 190, 100))
 end)
 
 addBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
     local hrp = getRoot()
-    if not hrp then
-        setStatus("✗ нет персонажа", Color3.fromRGB(225, 75, 75)); return
-    end
+    if not hrp then setStatus("✗ нет персонажа", Color3.fromRGB(225, 75, 75)); return end
     local cam = workspace.CurrentCamera
     table.insert(S.points, {
         pos = hrp.Position, cf = hrp.CFrame,
@@ -1613,9 +2026,7 @@ addBtn.MouseButton1Click:Connect(function()
         mouseIsUI = S.currentMouseIsUI,
         clickType = S.currentClickType,
     })
-    renderList()
-    saveState()
-    updateSaveInfo("+" .. #S.points)
+    renderList(); saveState()
     setStatus(string.format("＋ добавлено #%d", #S.points), Color3.fromRGB(50, 190, 100))
 end)
 
@@ -1626,13 +2037,23 @@ end)
 
 stopBtn.MouseButton1Click:Connect(function()
     textBox:ReleaseFocus()
-    if S.tourActive then
-        stopTour()
-        setStatus("⏹ тур остановлен", Color3.fromRGB(255, 175, 65))
-    elseif S.flyActive then
-        stopFly()
-        restoreArrivalCamera()
-        setStatus("⏹ полёт остановлен", Color3.fromRGB(255, 175, 65))
+    local didSomething = false
+    if S.tourActive then stopTour(); didSomething = true end
+    if S.flyActive then stopFly(); restoreArrivalCamera(); didSomething = true end
+    if S.autoLoop or S.hopAfterTour then
+        S.autoLoop = false
+        S.hopAfterTour = false
+        setBtnToggle(loopBtn, false, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+            "AutoLoop: ON", "AutoLoop: OFF")
+        setBtnToggle(hopBtn, false, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+            "Hop after tour: ON", "Hop after tour: OFF")
+        saveState()
+        didSomething = true
+    end
+    if didSomething then
+        setStatus("⏹ всё выключено + сохранено", Color3.fromRGB(255, 175, 65))
+    else
+        setStatus("уже всё выключено", Color3.fromRGB(120, 120, 140))
     end
 end)
 
@@ -1640,9 +2061,7 @@ clearBtn.MouseButton1Click:Connect(function()
     if #S.points == 0 then setStatus("уже пусто"); return end
     stopTour()
     S.points = {}
-    renderList()
-    saveState()
-    updateSaveInfo("cleared")
+    renderList(); saveState()
     setStatus("очищено")
 end)
 
@@ -1651,7 +2070,7 @@ keyBtn.MouseButton1Click:Connect(function()
     S.rebindMode = true
     keyBtn.Text = "..."
     keyBtn.BackgroundColor3 = Color3.fromRGB(255, 175, 65)
-    setStatus("нажми клавишу (Esc=отмена, Backspace=без клавиши)", Color3.fromRGB(255, 175, 65))
+    setStatus("нажми клавишу (Esc=отмена, Bksp=без)", Color3.fromRGB(255, 175, 65))
 end)
 keyBtn.MouseEnter:Connect(function()
     if not S.rebindMode then keyBtn.BackgroundColor3 = Color3.fromRGB(110, 110, 160) end
@@ -1673,9 +2092,6 @@ textBox.Focused:Connect(function()
     if S.rebindMode then finishRebind(S.currentKey or Enum.KeyCode.E) end
 end)
 
---=====================================================================
--- DRAG
---=====================================================================
 local dragging, dragStart, startPos = false, nil, nil
 title.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
@@ -1699,9 +2115,6 @@ UserInputService.InputEnded:Connect(function(input)
     end
 end)
 
---=====================================================================
--- INPUT
---=====================================================================
 local function doPickMouse()
     local vp, w, isUI = captureMouseAtCursor()
     S.currentMouseScreen = vp
@@ -1712,7 +2125,6 @@ local function doPickMouse()
     pickMouseBtn.BackgroundColor3 = Color3.fromRGB(0, 140, 200)
     S.pickArmMode = false
     setStatus(string.format("🎯 (%d,%d) %s", math.floor(vp.X), math.floor(vp.Y), isUI and "[UI]" or "[3D]"), Color3.fromRGB(50, 190, 100))
-    dprint("picked mouse vp=", vp.X, vp.Y, "isUI=", isUI)
 end
 
 UserInputService.InputBegan:Connect(function(input, gp)
@@ -1732,45 +2144,56 @@ UserInputService.InputBegan:Connect(function(input, gp)
             if gui then gui.Enabled = not gui.Enabled end
             return
         end
+        if input.KeyCode == Enum.KeyCode.F1 then
+            if S.tourActive then stopTour() end
+            if S.flyActive then stopFly(); restoreArrivalCamera() end
+            S.autoLoop = false
+            S.hopAfterTour = false
+            setBtnToggle(loopBtn, false, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+                "AutoLoop: ON", "AutoLoop: OFF")
+            setBtnToggle(hopBtn, false, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+                "Hop after tour: ON", "Hop after tour: OFF")
+            saveState()
+            setStatus("⏹ F1: всё выключено + сохранено", Color3.fromRGB(255, 175, 65))
+            return
+        end
     end
 end)
 
---=====================================================================
--- MAIN LOOP
---=====================================================================
 RunService.RenderStepped:Connect(function(dt)
-    local hrp = getRoot()
-    if hrp then
-        local p = hrp.Position
-        xLabel.Text = string.format("%.2f", p.X)
-        yLabel.Text = string.format("%.2f", p.Y)
-        zLabel.Text = string.format("%.2f", p.Z)
-    else
-        xLabel.Text = "—"; yLabel.Text = "—"; zLabel.Text = "—"
-    end
-    if S.flyActive then
-        local cur = getRoot()
-        if not cur or not S.bv or not S.bv.Parent then
-            local cb = S.flyOnArrive; stopFly(); if cb then cb() end; return
-        end
-        local diff = S.flyTarget - cur.Position
-        local dist = diff.Magnitude
-        if dist < S.arrivalDist then
-            local cb = S.flyOnArrive; stopFly(); if cb then cb() end; return
-        end
-        local speed
-        if dist < 6 then
-            speed = math.min(dist * 6, S.maxSpeed)
+    pcall(function()
+        local hrp = getRoot()
+        if hrp then
+            local p = hrp.Position
+            if xLabel then xLabel.Text = string.format("%.2f", p.X) end
+            if yLabel then yLabel.Text = string.format("%.2f", p.Y) end
+            if zLabel then zLabel.Text = string.format("%.2f", p.Z) end
         else
-            speed = math.min(dist * 16, S.maxSpeed)
+            if xLabel then xLabel.Text = "—" end
+            if yLabel then yLabel.Text = "—" end
+            if zLabel then zLabel.Text = "—" end
         end
-        S.bv.Velocity = diff.Unit * speed
-    end
+        if S.flyActive then
+            local cur = getRoot()
+            if not cur or not S.bv or not S.bv.Parent then
+                local cb = S.flyOnArrive; stopFly(); if cb then cb() end; return
+            end
+            local diff = S.flyTarget - cur.Position
+            local dist = diff.Magnitude
+            if dist < S.arrivalDist then
+                local cb = S.flyOnArrive; stopFly(); if cb then cb() end; return
+            end
+            local speed
+            if dist < 6 then
+                speed = math.min(dist * 6, S.maxSpeed)
+            else
+                speed = math.min(dist * 16, S.maxSpeed)
+            end
+            S.bv.Velocity = diff.Unit * speed
+        end
+    end)
 end)
 
---=====================================================================
--- RESPAWN
---=====================================================================
 player.CharacterAdded:Connect(function()
     if S.tourActive then
         stopTour()
@@ -1781,34 +2204,22 @@ player.CharacterAdded:Connect(function()
     tryAutoStart()
 end)
 
---=====================================================================
--- INIT
---=====================================================================
 if loadState() then
-    renderList()
-    if S.currentKey then keyBtn.Text = S.currentKey.Name end
-    for i, h in ipairs(HOLD_CYCLE) do
-        if math.abs(h - S.currentKeyHold) < 0.001 then
-            S.currentKeyHoldIdx = i
-            holdBtn.Text = "Hold: " .. HOLD_LABEL[i]
-            break
-        end
-    end
-    enterToggle.Text = (S.currentEnter and "☑" or "☐") .. " Enter"
-    enterToggle.TextColor3 = S.currentEnter and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(175, 175, 195)
-    clickTypeBtn.Text = CLICK_LABEL[S.currentClickType] or "Click: Left"
-    loopBtn.Text = (S.autoLoop and "☑" or "☐") .. " AutoLoop (re-tour on join)"
-    loopBtn.BackgroundColor3 = S.autoLoop and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(60, 90, 130)
-    hopBtn.Text = (S.hopAfterTour and "☑" or "☐") .. " Hop after tour"
-    hopBtn.BackgroundColor3 = S.hopAfterTour and Color3.fromRGB(50, 190, 100) or Color3.fromRGB(60, 90, 130)
-    updateSaveInfo("loaded " .. #S.points .. " pts")
+    applyLoadedToUi()
     setStatus("готов · загружено " .. #S.points .. " точек", Color3.fromRGB(50, 190, 100))
 else
     renderList()
     updateSaveInfo("new session")
-    setStatus("готов · COORDS · ADD · TOUR · F4 pick")
+    setStatus("готов · F4 pick · F1 stop · hop → DE/NL/FR")
 end
 updateMouseInfo()
+
+setBtnToggle(loopBtn, S.autoLoop, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+    "AutoLoop: ON", "AutoLoop: OFF")
+setBtnToggle(hopBtn, S.hopAfterTour, Color3.fromRGB(40, 220, 90), Color3.fromRGB(60, 90, 130),
+    "Hop after tour: ON", "Hop after tour: OFF")
+
 tryAutoStart()
 
-print("[CoordHUD] PATCH v3.6: server hop MIN_PLAYERS + сортировка по убыванию")
+print("[CoordHUD] PATCH v4.2: server hop filter regions=" .. table.concat(S.preferredRegions, ",")
+    .. " strict=" .. tostring(S.strictRegionHop))
